@@ -156,12 +156,15 @@ export function hasImages(messages) {
  * @param {{ inReasoning: boolean }} state - carried across chunks of one stream
  * @returns {Array<{ kind: string, text: string }>}
  */
+const REASONING_OPEN = '<｜begin▁of▁thinking｜>'
+const REASONING_CLOSE = '<｜end▁of▁thinking｜>'
+
 export function splitReasoning(text, state) {
   const out = []
   let rest = text
   while (rest.length > 0) {
     if (state.inReasoning) {
-      const close = rest.indexOf('<｜end▁of▁thinking｜>')
+      const close = rest.indexOf(REASONING_CLOSE)
       if (close === -1) {
         if (rest.length > 0) out.push({ kind: CHUNK.REASONING, text: rest })
         rest = ''
@@ -169,11 +172,11 @@ export function splitReasoning(text, state) {
       }
       const reasoning = rest.slice(0, close)
       if (reasoning.length > 0) out.push({ kind: CHUNK.REASONING, text: reasoning })
-      rest = rest.slice(close + '<｜end▁of▁thinking｜>'.length)
+      rest = rest.slice(close + REASONING_CLOSE.length)
       state.inReasoning = false
       continue
     }
-    const open = rest.indexOf(' thinking')
+    const open = rest.indexOf(REASONING_OPEN)
     if (open === -1) {
       if (rest.length > 0) out.push({ kind: CHUNK.TEXT, text: rest })
       rest = ''
@@ -181,7 +184,7 @@ export function splitReasoning(text, state) {
     }
     const answer = rest.slice(0, open)
     if (answer.length > 0) out.push({ kind: CHUNK.TEXT, text: answer })
-    rest = rest.slice(open + ' thinking'.length)
+    rest = rest.slice(open + REASONING_OPEN.length)
     state.inReasoning = true
   }
   return out
