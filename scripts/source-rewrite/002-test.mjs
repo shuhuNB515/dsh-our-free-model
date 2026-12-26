@@ -412,6 +412,10 @@ await check('sweeping drops expired stamps and reports no change when clean', ()
   assert.equal(sweepExpiredCooldowns([{ id: 'a' }], 1_000), undefined)
   assert.deepEqual(sweepExpiredCooldowns([{ id: 'a', modelRateLimits: { only: 100 } }], 1_000)?.[0].modelRateLimits, undefined,
     'an emptied map must be removed, not left as {}')
+  const untouched = { id: 'b', modelRateLimits: { live: 9_000 } }
+  const mixed = sweepExpiredCooldowns([{ id: 'a', modelRateLimits: { old: 100 } }, untouched], 1_000)
+  assert.equal(mixed?.[0].modelRateLimits, undefined)
+  assert.equal(mixed?.[1], untouched, 'an unaffected account after a dirty row must be kept as-is')
 })
 
 await check('generation counters only move forward', () => {

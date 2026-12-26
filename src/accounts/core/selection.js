@@ -138,14 +138,16 @@ export function sweepExpiredCooldowns(accounts, now) {
   let changed = false
   const next = accounts.map(entry => {
     if (entry.modelRateLimits === undefined) return entry
+    let entryChanged = false
     const limits = { ...entry.modelRateLimits }
     for (const [modelId, resetAt] of Object.entries(limits)) {
       if (resetAt > 0 && now >= resetAt) {
         delete limits[modelId]
-        changed = true
+        entryChanged = true
       }
     }
-    if (!changed) return entry
+    if (!entryChanged) return entry
+    changed = true
     const normalized = normalizeRateLimits(limits)
     const updated = { ...entry }
     if (normalized === undefined) delete updated.modelRateLimits
