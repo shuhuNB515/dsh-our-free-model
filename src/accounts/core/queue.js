@@ -456,8 +456,11 @@ export function withQueueRotation({ provider, options, create, timing = {} }) {
           const rotated = await turnStorage.run(turn, () => rotate(turn))
           if (rotated) continue
         }
+        const rawWait = typeof error.retryAfterMs === 'number' && Number.isFinite(error.retryAfterMs)
+          ? error.retryAfterMs
+          : 1_000
         const waitMs = Math.min(
-          Math.max(100, error.retryAfterMs ?? 1_000),
+          Math.max(100, rawWait),
           QUEUE_MAX_DELAY_MS,
           deadline - now(),
         )

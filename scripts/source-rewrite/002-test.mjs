@@ -566,6 +566,22 @@ await check('a queue error before any output retries on the same turn', async ()
   assert.equal(opened().length, 2, 'the turn did not retry')
 })
 
+await check('non-finite queue retryAfterMs falls back to 1000 ms', async () => {
+  const slept = []
+  const { wrapped } = rotationHarness({
+    attempts: [
+      async function* () { throw new ModelQueuedError('queued', { retryAfterMs: Number.NaN }) },
+      async function* () { throw new ModelQueuedError('queued', { retryAfterMs: Number.POSITIVE_INFINITY }) },
+      yields('ok'),
+    ],
+    timing: { sleep: async ms => { slept.push(ms) } },
+  })
+  const out = []
+  for await (const chunk of wrapped.stream({ model: 'm' })) out.push(chunk)
+  assert.deepEqual(out, ['ok'])
+  assert.deepEqual(slept, [1_000, 1_000])
+})
+
 await check('a queue error after output is rethrown, never replayed', async () => {
   const { wrapped, opened } = rotationHarness({
     attempts: [
