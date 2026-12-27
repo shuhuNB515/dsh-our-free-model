@@ -29,11 +29,15 @@ const LOOPBACK_NAMES = new Set(['127.0.0.1', '[::1]', '::1', 'localhost'])
  * quota to the whole subnet on the strength of a string in a settings file.
  */
 export function isLoopbackHost(value) {
-  const raw = String(value ?? '').trim()
+  if (typeof value !== 'string') return false
+  const raw = value.trim()
+  if (raw === '') return false
   // URL's authority parser requires brackets around an IPv6 literal, but the
   // listener accepts the bare spelling too (`resolveLoopbackBind` strips the
   // brackets itself, and the standalone URL formatter names `::1` directly).
   if (raw === '::1') return true
+  if (/[/?#@\\]/.test(raw)) return false
+  if (raw.includes(':') && !(raw.startsWith('[') && raw.endsWith(']'))) return false
   const authority = authorityOf(raw, 'http')
   return authority !== null && LOOPBACK_NAMES.has(authority.hostname)
 }
@@ -147,7 +151,7 @@ export function structuralRejection(req) {
 
 /** Return a fixed reason without exposing caller-supplied strings. */
 function structuralReason(req) {
-  const host = authorityOf(req.headers.host, 'http')
+  const host = authorityOf(req.headers.host, 'http', { allowScheme: false, allowPath: false })
   if (host === null || !LOOPBACK_NAMES.has(host.hostname)) return 'host-not-loopback'
   const site = String(req.headers['sec-fetch-site'] ?? '').toLowerCase()
   if (site === 'cross-site') return 'cross-site'
@@ -161,7 +165,7 @@ function structuralReason(req) {
       if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) return 'desktop-relay-markers'
       continue
     }
-    const authority = authorityOf(raw.trim())
+    const authority = authorityOf(raw.trim(), undefined, { requireScheme: true })
     if (authority === null) return `${header}-invalid`
     // The web server speaks plain http on a loopback bind, so an Origin that
     // claims https — or any other scheme — is not this page.
@@ -182,15 +186,22 @@ function isDesktopRelayReferer(value) {
 }
 
 /** Split a Host/Origin/Referer value into {scheme, hostname, port}, defaulting the port. */
-function authorityOf(value, defaultScheme) {
-  if (typeof value !== 'string' || value.trim() === '') return null
+function authorityOf(value, defaultScheme, { allowScheme = true, requireScheme = false, allowPath = true } = {}) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed === '') return null
+  const hasScheme = trimmed.includes('://')
+  if (requireScheme && !hasScheme) return null
+  if (!allowScheme && hasScheme) return null
+  if (!allowPath && /[/?#@\\]/.test(trimmed)) return null
   let url
   try {
-    url = new URL(value.includes('://') ? value.trim() : `${defaultScheme ?? 'http'}://${value.trim()}`)
+    url = new URL(hasScheme ? trimmed : `${defaultScheme ?? 'http'}://${trimmed}`)
   } catch {
     return null
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.username !== '' || url.password !== '') return null
   const port = url.port === '' ? (url.protocol === 'https:' ? '443' : '80') : url.port
   return { scheme: url.protocol.replace(':', ''), hostname: url.hostname.toLowerCase(), port }
 }

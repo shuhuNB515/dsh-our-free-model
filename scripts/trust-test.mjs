@@ -25,7 +25,11 @@ check('a bare IPv6 loopback literal is a valid bind host', () => {
   for (const host of ['127.0.0.1', 'localhost', '[::1]', '::1']) {
     assert.equal(isLoopbackHost(host), true, host)
   }
-  for (const host of ['0.0.0.0', '192.168.1.2', 'evil.example', '', undefined]) {
+  for (const host of [
+    '0.0.0.0', '192.168.1.2', 'evil.example', '', undefined,
+    '127.0.0.1:8080', '[::1]:8080', 'http://127.0.0.1', 'user@127.0.0.1',
+    '127.0.0.1/path', '127.0.0.1?q=1', '127.0.0.1#frag',
+  ]) {
     assert.equal(isLoopbackHost(host), false, String(host))
   }
 })
@@ -41,6 +45,9 @@ check('same-origin loopback request passes', () => {
 })
 check('a Host that is not loopback is refused (DNS rebinding)', () => {
   assert.equal(structuralRejection(req({ host: 'evil.example:8080' })), 403)
+  assert.equal(structuralRejection(req({ host: 'http://127.0.0.1:8080' })), 403)
+  assert.equal(structuralRejection(req({ host: 'user@127.0.0.1:8080' })), 403)
+  assert.equal(structuralRejection(req({ host: '127.0.0.1:8080/path' })), 403)
   assert.equal(structuralRejection(req({})), 403)
 })
 check('cross-site fetches are refused', () => {
@@ -51,6 +58,10 @@ check('mismatched Origin/Referer authority is refused', () => {
   assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', origin: 'http://evil.example:8080' })), 403)
   assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', referer: 'https://127.0.0.1:8080/x' })), 403)
   assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', origin: 'null' })), 403)
+  assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', origin: '127.0.0.1:8080' })), 403)
+  assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', origin: 'http://user@127.0.0.1:8080' })), 403)
+  assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', referer: '127.0.0.1:8080/settings' })), 403)
+  assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', referer: 'http://user:pass@127.0.0.1:8080/' })), 403)
 })
 check('non-http Origin schemes are refused', () => {
   assert.equal(structuralRejection(req({ host: '127.0.0.1:8080', origin: 'file:///etc/passwd' })), 403)
