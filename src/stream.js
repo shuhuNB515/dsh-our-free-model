@@ -35,17 +35,22 @@ function createDsmlScrubber() {
   let held = ''
   return {
     push(delta) {
-      let text = held + delta
+      let text = (held + delta).replace(DSML_TAG, '')
       held = ''
+      const open = text.indexOf(DSML_OPENING)
+      if (open !== -1) {
+        held = text.slice(open)
+        return text.slice(0, open)
+      }
       const cut = text.lastIndexOf('<')
       if (cut !== -1) {
         const tail = text.slice(cut)
-        if (DSML_OPENING.startsWith(tail) || (tail.startsWith(DSML_OPENING) && !tail.includes('>'))) {
+        if (DSML_OPENING.startsWith(tail)) {
           held = tail
           text = text.slice(0, cut)
         }
       }
-      return text.replace(DSML_TAG, '')
+      return text
     },
     flush() {
       const out = held

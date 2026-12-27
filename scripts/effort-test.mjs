@@ -270,7 +270,12 @@ check('and with no fallback it respects the free serving-lane ceiling', budgetFo
       }
     }
   }
-  for (const tail of ['<｜DSML｜ calls', '<｜DSML｜invoke name="tool"']) {
+  for (const tail of [
+    '<｜DSML｜ calls',
+    '<｜DSML｜invoke name="tool"',
+    '<｜DSML｜invoke expr="a < b"',
+    '<｜DSML｜first <｜DSML｜second',
+  ]) {
     const frames = [JSON.stringify({ choices: [{ delta: { content: tail } }] }), JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })]
     const chunks = []
     const states = []
@@ -278,6 +283,19 @@ check('and with no fallback it respects the free serving-lane ceiling', budgetFo
     check(`unfinished DSML control tail ${tail} is dropped`, chunks.length, 0)
     check(`unfinished DSML control tail ${tail} never marks sawText`, states.at(-1).sawText, false)
     check(`unfinished DSML control tail ${tail} never fills answerText`, states.at(-1).answerText, '')
+  }
+  {
+    const frames = [
+      JSON.stringify({ choices: [{ delta: { content: 'Hello <｜DSML｜invoke expr="a < b"' } }] }),
+      JSON.stringify({ choices: [{ delta: { content: '>World' } }] }),
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+    ]
+    const chunks = []
+    const states = []
+    for await (const chunk of readStream(frames, 'chat', new Map(), undefined, { onState: state => states.push(state) })) chunks.push(chunk)
+    check('split DSML tag containing inner < is stripped completely',
+      chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Hello World')
+    check('split DSML tag containing inner < never leaks into answerText', states.at(-1).answerText, 'Hello World')
   }
   {
     const frames = [JSON.stringify({ choices: [{ delta: { content: 'abc<' } }] }), JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })]
