@@ -88,4 +88,19 @@ recordGatewayUsage(persisted, rpmKey.metadata.id, { tokens: 12, estimatedTokens:
 recordGatewayUsage(persisted, rpmKey.metadata.id, { tokens: 3, estimatedTokens: true, status: 500, at: 2000 })
 const row = persisted.value.gatewayKeys[rpmKey.metadata.id]
 assert.deepEqual({ requests: row.requests, failed: row.failed, tokens: row.tokens, estimated: row.estimatedTokens }, { requests: 2, failed: 1, tokens: 15, estimated: true })
+
+let clock = 100_000
+const unitLimiter = createGatewayLimiter({ now: () => (clock += 10) })
+const unitPrincipal = { id: 'k-unit', limits: { tpm: 100 } }
+const admitted = unitLimiter.admit(unitPrincipal, { estimateTokens: 20 })
+assert.equal(admitted.ok, true)
+assert.equal(clock, 100_010, 'admit samples the clock once per call')
+admitted.release()
+unitLimiter.settle(unitPrincipal, { estimatedTokens: -50, actualTokens: 0 })
+assert.equal(unitLimiter.snapshot('k-unit').tokensLastMinute, 20, 'negative estimatedTokens must not invent phantom usage')
+unitLimiter.settle(unitPrincipal, { estimatedTokens: -50, actualTokens: 30 })
+assert.equal(unitLimiter.snapshot('k-unit').tokensLastMinute, 50, 'negative estimatedTokens clamps to zero rather than inflating delta')
+unitLimiter.settle(unitPrincipal, { estimatedTokens: 10, actualTokens: -25 })
+assert.equal(unitLimiter.snapshot('k-unit').tokensLastMinute, 50, 'negative actualTokens is ignored')
+
 process.stdout.write('gateway-limits: rpm, tpm, concurrency, master bypass, usage telemetry and persistence passed\n')

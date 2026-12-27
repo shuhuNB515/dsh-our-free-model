@@ -26,10 +26,10 @@ export function createGatewayLimiter({ now = Date.now } = {}) {
   const active = new Map()
   const windows = new Map()
 
-  function windowFor(id) {
+  function windowFor(id, timestamp = now()) {
     let row = windows.get(id)
     if (!row) { row = { requests: [], tokens: [], tokensUsed: 0 }; windows.set(id, row) }
-    const cutoff = now() - MINUTE
+    const cutoff = timestamp - MINUTE
     while (row.requests.length && row.requests[0] <= cutoff) row.requests.shift()
     while (row.tokens.length && row.tokens[0].at <= cutoff) { row.tokensUsed -= row.tokens.shift().tokens }
     if (row.tokensUsed < 0) row.tokensUsed = 0
@@ -53,20 +53,21 @@ export function createGatewayLimiter({ now = Date.now } = {}) {
     if (limits.concurrency && running >= limits.concurrency) {
       return reject('concurrency_exceeded', `this API key allows ${limits.concurrency} concurrent request(s)`)
     }
-    const row = windowFor(id)
+    const timestamp = now()
+    const row = windowFor(id, timestamp)
     if (limits.rpm && row.requests.length >= limits.rpm) {
-      const retryAfter = Math.max(1, Math.ceil((row.requests[0] + MINUTE - now()) / 1000))
+      const retryAfter = Math.max(1, Math.ceil((row.requests[0] + MINUTE - timestamp) / 1000))
       return reject('rate_limit_exceeded', `this API key allows ${limits.rpm} request(s) per minute`, retryAfter)
     }
-    const tokens = Number.isSafeInteger(estimateTokens) && estimateTokens > 0 ? estimateTokens : 0
+    const tokens = positive(estimateTokens) ? estimateTokens : 0
     if (limits.tpm && row.tokensUsed + tokens > limits.tpm) {
-      const retryAfter = row.tokens[0] ? Math.max(1, Math.ceil((row.tokens[0].at + MINUTE - now()) / 1000)) : 1
+      const retryAfter = row.tokens[0] ? Math.max(1, Math.ceil((row.tokens[0].at + MINUTE - timestamp) / 1000)) : 1
       return reject('rate_limit_exceeded', `this API key allows ${limits.tpm} token(s) per minute`, retryAfter)
     }
     active.set(id, running + 1)
-    row.requests.push(now())
+    row.requests.push(timestamp)
     if (tokens) {
-      row.tokens.push({ at: now(), tokens })
+      row.tokens.push({ at: timestamp, tokens })
       row.tokensUsed += tokens
     }
     let released = false
@@ -89,10 +90,13 @@ export function createGatewayLimiter({ now = Date.now } = {}) {
     if (!limits?.tpm) return
     const id = principal.id
     if (typeof id !== 'string' || id === '') return
-    const row = windowFor(id)
-    const delta = Math.max(0, (Number.isSafeInteger(actualTokens) ? actualTokens : 0) - (Number.isSafeInteger(estimatedTokens) ? estimatedTokens : 0))
+    const timestamp = now()
+    const row = windowFor(id, timestamp)
+    const actual = positive(actualTokens) ? actualTokens : 0
+    const estimated = positive(estimatedTokens) ? estimatedTokens : 0
+    const delta = Math.max(0, actual - estimated)
     if (!delta) return
-    row.tokens.push({ at: now(), tokens: delta })
+    row.tokens.push({ at: timestamp, tokens: delta })
     row.tokensUsed += delta
   }
 
