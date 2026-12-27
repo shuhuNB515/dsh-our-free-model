@@ -46,6 +46,26 @@ test('native usage keeps unknown distinct from zero and preserves units', () => 
   assert.equal(account.source.kind, 'official')
 })
 
+test('ignores null window entries and avoids prototype lookups for window labels', () => {
+  const sub = normalizeSubscription({
+    provider: 'codex', id: 'proto', enabled: true,
+    quota: {
+      status: 'ok', checkedAt: new Date(at).toISOString(),
+      windows: [null, 'bad', { id: 'constructor', remainingPercent: 80 }, { id: 'toString', remainingPercent: 40 }],
+    },
+  }, at)
+  assert.equal(sub.windows.length, 2)
+  assert.equal(sub.windows[0].label, 'constructor')
+  assert.equal(sub.windows[1].label, 'toString')
+
+  const native = normalizeNative({ packageId: 'p', providerId: 'q', accountId: 'proto' }, {
+    state: 'known', fetchedAt: at,
+    windows: [null, { id: 'valueOf', state: 'known', unit: 'requests', used: 2, limit: 10, remaining: 8 }],
+  }, { name: 'Q' }, at)
+  assert.equal(native.windows.length, 1)
+  assert.equal(native.windows[0].label, 'valueOf')
+})
+
 test('a failed refresh keeps the last official reading and marks it stale', () => {
   const good = normalizeSubscription({
     provider: 'claude', id: 'a', enabled: true,

@@ -43,12 +43,15 @@ const percent = value => {
 const clone = value => value === undefined ? undefined : structuredClone(value)
 const accountKey = (kind, providerId, accountId) => healthId('quota', kind, providerId, accountId)
 
+const windowLabel = (id, fallback) => (typeof id === 'string' && Object.hasOwn(QUOTA_WINDOW_LABELS, id) ? QUOTA_WINDOW_LABELS[id] : fallback)
+
 function windowFromPercent(id, value, { resetsAt, startsAt, endsAt, state = 'known' } = {}) {
   const remaining = percent(value)
   if (remaining === undefined) return null
+  const normalizedId = text(id)
   return {
-    id: text(id) ?? 'window',
-    label: QUOTA_WINDOW_LABELS[id] ?? text(id) ?? 'quota',
+    id: normalizedId ?? 'window',
+    label: windowLabel(normalizedId, normalizedId ?? 'quota'),
     unit: 'percent',
     currency: null,
     used: Math.max(0, 100 - remaining),
@@ -74,7 +77,7 @@ function windowFromUsage(window) {
     : used !== null && limit !== null && limit > 0 ? Math.max(0, Math.min(100, 100 - (used / limit) * 100)) : null
   return {
     id,
-    label: QUOTA_WINDOW_LABELS[id] ?? id,
+    label: windowLabel(id, id),
     unit,
     currency: text(window.currency) ?? null,
     used,
@@ -145,6 +148,7 @@ export function normalizeSubscription(account, now = Date.now()) {
   const quota = account.quota && typeof account.quota === 'object' ? account.quota : {}
   const checkedAt = time(quota.checkedAt) ?? now
   const windows = (Array.isArray(quota.windows) ? quota.windows : []).flatMap(window => {
+    if (!window || typeof window !== 'object') return []
     const row = windowFromPercent(window.id ?? window.model, window.remainingPercent, {
       resetsAt: window.resetsAt, startsAt: window.startsAt, endsAt: window.endsAt,
       state: ['known', 'unknown', 'error'].includes(window.state) ? window.state : 'known',
