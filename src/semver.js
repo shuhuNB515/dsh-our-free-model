@@ -18,7 +18,7 @@ export function parseVersion(value) {
   // version unparseable ("is not a valid semver"), and comparing it by byte
   // order answered "newer", which defeated the updater's already-installed
   // check for every rebuild of one version.
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(String(value ?? '').trim())
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(String(value ?? '').trim())
   if (match === null) return null
   const pre = match[4] === undefined ? null : match[4].split('.')
   return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), pre }
@@ -43,7 +43,12 @@ export function compareVersions(a, b) {
     if (y === undefined) return 1
     const xn = /^\d+$/.test(x)
     const yn = /^\d+$/.test(y)
-    if (xn && yn && Number(x) !== Number(y)) return Number(x) < Number(y) ? -1 : 1
+    if (xn && yn) {
+      const xb = BigInt(x)
+      const yb = BigInt(y)
+      if (xb !== yb) return xb < yb ? -1 : 1
+      continue
+    }
     if (xn !== yn) return xn ? -1 : 1
     if (x !== y) return x < y ? -1 : 1
   }
