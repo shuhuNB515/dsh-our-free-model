@@ -228,6 +228,24 @@ cases.push({
   },
 })
 
+// ── 16. 带 userinfo 的 URL 或无效网关端口不得写入 session_id ──
+cases.push({
+  name: 'loopback URLs with userinfo and invalid gatewayPort values are rejected',
+  run: () => {
+    for (const baseURL of ['http://user:pass@127.0.0.1:8326/v1', 'http://token@localhost:8326/v1']) {
+      const headers = fakeHeaders()
+      assert.equal(attach({ ...gatewayRequest, baseURL }, headers), false)
+      assert.equal(headers.store.has('session_id'), false)
+    }
+    for (const port of [undefined, null, NaN, 0, -1, 65536, 8326.5]) {
+      const invalidAttach = createSessionHeaderAttacher({ gatewayPort: port })
+      const headers = fakeHeaders()
+      assert.equal(invalidAttach(gatewayRequest, headers), false)
+      assert.equal(headers.store.has('session_id'), false)
+    }
+  },
+})
+
 let failed = 0
 for (const { name, run } of cases) {
   try {

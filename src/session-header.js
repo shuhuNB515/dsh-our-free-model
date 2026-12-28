@@ -21,8 +21,12 @@ function normalizeSessionId(value) {
  * @param {unknown} baseURL 路由的 `baseURL`（宿主提供，形状不可信）
  * @param {number} gatewayPort 本机渠道网关监听的端口
  */
+function isValidPort(port) {
+  return Number.isSafeInteger(port) && port >= 1 && port <= 65535
+}
+
 function targetsGateway(baseURL, gatewayPort) {
-  if (typeof baseURL !== 'string' || baseURL.length === 0) return false
+  if (!isValidPort(gatewayPort) || typeof baseURL !== 'string' || baseURL.length === 0) return false
   let parsed
   try {
     parsed = new URL(baseURL)
@@ -30,7 +34,8 @@ function targetsGateway(baseURL, gatewayPort) {
     // 不是合法 URL（配置写错、相对路径）→ 不当成网关，原样放行。
     return false
   }
-  if (!['http:', 'https:'].includes(parsed.protocol) || !LOOPBACK_HOSTS.has(parsed.hostname)) return false
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return false
+  if (!LOOPBACK_HOSTS.has(parsed.hostname)) return false
   const port = parsed.port === ''
     ? (parsed.protocol === 'https:' ? '443' : '80')
     : parsed.port
@@ -45,7 +50,7 @@ function targetsGateway(baseURL, gatewayPort) {
  * @returns {(request: unknown, headers: unknown) => boolean}
  *   返回 `true` 表示确实写入了头，`false` 表示按条件跳过（都不抛错）。
  */
-export function createSessionHeaderAttacher({ gatewayPort }) {
+export function createSessionHeaderAttacher({ gatewayPort } = {}) {
   return function attachSessionHeader(request, headers) {
     // waterfall 的入参形状由宿主定义，做防御性读取：任一环节不符预期就原样
     // 放行。这个函数在请求关键路径上，抛错会让整轮推理失败。
