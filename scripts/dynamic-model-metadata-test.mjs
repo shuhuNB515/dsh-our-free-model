@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { menuVectors } from '../packages/plugin-sdk/tests/model-menu-vectors.mjs'
 import { assertContract } from '../packages/plugin-sdk/src/index.mjs'
 import { normalizeModels } from '../src/plugin-platform/adapters/models.mjs'
-import { modelFeatures, modelMetadata, listingRows } from '../src/model-metadata.js'
+import { modelFeatures, modelMetadata, listingRows, mergeMetadata } from '../src/model-metadata.js'
 import { buildAggregateCatalog, discoverModels, currentMetadata } from '../src/aggregate.js'
 import { buildEacCatalog, parseListing } from '../src/catalog.js'
 import { FreeModelAdapter, ACCOUNT_CHANNEL_PROVIDERS, accountChannelCatalog, ROUTE_MAIN, assertC10Vision, c10VisionFor, C10_CLOUD_VISION } from '../src/adapter.js'
@@ -282,4 +282,15 @@ assert.equal(modelMetadata({ id: 'only-invalid', input_modalities: ['image/', 'i
       assert.deepEqual(sent.splice(0), [maxTokens])
     }
   }
+}
+
+{
+  const unsafe = modelMetadata({ id: 'clean-id', slug: 'bad\r\nslug\0' })
+  assert.deepEqual(unsafe, { id: 'clean-id' })
+  assert.equal(mergeMetadata(null), null)
+  const merged = mergeMetadata(
+    [{ id: 'm1', context_length: 8192 }],
+    [null, undefined, { notId: 1 }, { id: 'm1', maxOutput: 2048 }],
+  )
+  assert.deepEqual(merged, [{ id: 'm1', contextWindow: 8192, maxOutput: 2048 }])
 }

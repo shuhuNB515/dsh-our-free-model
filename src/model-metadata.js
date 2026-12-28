@@ -15,7 +15,7 @@ export function modelMetadata(row) {
   if (!id || id.length > 4096 || /[\r\n\0]/.test(id)) return null
   const m = { id }
   if (typeof row === 'string') return m
-  if (typeof row.slug === 'string' && row.slug.length <= 4096) m.slug = row.slug
+  if (typeof row.slug === 'string' && row.slug.length <= 4096 && !/[\r\n\0]/.test(row.slug)) m.slug = row.slug
   const max = positive(row.max_context_window, row.maxContextWindow)
   const context = positive(row.context_window, row.contextWindow, row.context_length, row.limit?.context, max)
   const output = positive(row.max_output_tokens, row.max_output, row.max_completion_tokens, row.maxOutput, row.limit?.output)
@@ -62,7 +62,12 @@ export function menuFields(meta) {
 }
 
 export function mergeMetadata(rows, previous = []) {
-  const old = new Map(previous.map(row => [row.id, row]))
+  if (!Array.isArray(rows)) return null
+  const old = new Map(
+    (Array.isArray(previous) ? previous : [])
+      .filter(row => row && typeof row.id === 'string')
+      .map(row => [row.id, row])
+  )
   const next = new Map()
   for (const raw of rows) {
     const row = modelMetadata(raw)
