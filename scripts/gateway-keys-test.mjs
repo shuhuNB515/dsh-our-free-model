@@ -95,4 +95,10 @@ for (let index = 0; index < MAX_GATEWAY_KEYS; index++) {
 assert.equal(full.length, MAX_GATEWAY_KEYS)
 assert.throws(() => makeKey(full, 'too many'), { code: 'GATEWAY_KEY_LIMIT' })
 
+const upperRecord = { ...first.records[0], id: first.records[0].id.toUpperCase() }
+assert.deepEqual(revokeGatewayKey([upperRecord], first.records[0].id.toLowerCase()), [])
+assert.deepEqual(revokeGatewayKey([first.records[0]], first.records[0].id.toUpperCase()), [])
+assert.equal(gatewayKeyAllows(first.metadata, null), false)
+assert.equal(gatewayKeyAllows(first.metadata, 'chat:write'), false)
+
 process.stdout.write('gateway-keys: scoped create/list/auth/revoke and fail-closed validation passed\n')

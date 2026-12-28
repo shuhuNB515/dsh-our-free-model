@@ -135,7 +135,11 @@ function normalizeRecords(records) {
     if (!sameKeys(record, expected)) {
       throw fail('record has an invalid shape', 'INVALID_GATEWAY_KEY_STORE')
     }
-    if (typeof record.id !== 'string' || !ID_RE.test(record.id) || ids.has(record.id)) {
+    if (typeof record.id !== 'string' || !ID_RE.test(record.id)) {
+      throw fail('record id is invalid or duplicated', 'INVALID_GATEWAY_KEY_STORE')
+    }
+    const id = record.id.toLowerCase()
+    if (ids.has(id)) {
       throw fail('record id is invalid or duplicated', 'INVALID_GATEWAY_KEY_STORE')
     }
     if (typeof record.digest !== 'string' || !DIGEST_RE.test(record.digest) || digests.has(record.digest)) {
@@ -147,7 +151,7 @@ function normalizeRecords(records) {
       throw fail('record prefix is invalid or duplicated', 'INVALID_GATEWAY_KEY_STORE')
     }
     const normalized = {
-      id: record.id,
+      id,
       digest: record.digest,
       prefix: record.prefix,
       label: normalizeLabel(record.label),
@@ -236,7 +240,8 @@ export function listGatewayKeys(records) {
 export function revokeGatewayKey(records, id) {
   const current = normalizeRecords(records)
   if (typeof id !== 'string' || !ID_RE.test(id)) throw fail('id is invalid')
-  const next = current.filter(record => record.id !== id)
+  const normalizedId = id.toLowerCase()
+  const next = current.filter(record => record.id !== normalizedId)
   if (next.length === current.length) throw fail('gateway key not found', 'NOT_FOUND')
   return next
 }
@@ -255,8 +260,10 @@ export function authenticateGatewayKey(records, key) {
 }
 
 /** Check a key's operation scope and, where supplied, its exact model allowlist. */
-export function gatewayKeyAllows(principal, { scope, model } = {}) {
-  if (!isRecord(principal) || !SCOPE_SET.has(scope)) return false
+export function gatewayKeyAllows(principal, options = {}) {
+  if (!isRecord(principal) || !isRecord(options)) return false
+  const { scope, model } = options
+  if (!SCOPE_SET.has(scope)) return false
   let scopes
   try { scopes = normalizeScopes(principal.scopes) } catch { return false }
   if (!scopes.includes(scope)) return false
