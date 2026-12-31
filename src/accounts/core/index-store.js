@@ -267,6 +267,54 @@ export function normalizeGatewayEnabled(raw) {
 }
 
 /**
+ * Supported per-provider account selection strategies (Issue #228).
+ *
+ * - `priority` (default): preserve the user's manual drag order; cooldown exempts.
+ * - `round-robin` (explicit opt-in): rotate across non-cooling accounts after the last pick.
+ * - `quota-aware` (explicit opt-in): prefer accounts with higher trusted remaining quota,
+ *   failing open to manual order whenever a channel provides no quota reading.
+ */
+export const SELECTION_STRATEGIES = Object.freeze(['priority', 'round-robin', 'quota-aware'])
+
+export const DEFAULT_SELECTION_STRATEGY = 'priority'
+
+/**
+ * Normalise a single selection strategy name, falling back to `priority`.
+ *
+ * @param {unknown} raw
+ * @returns {'priority' | 'round-robin' | 'quota-aware'}
+ */
+export function normalizeSelectionStrategy(raw) {
+  if (typeof raw !== 'string') return DEFAULT_SELECTION_STRATEGY
+  const trimmed = raw.trim().toLowerCase()
+  return SELECTION_STRATEGIES.includes(trimmed)
+    ? /** @type {'priority' | 'round-robin' | 'quota-aware'} */ (trimmed)
+    : DEFAULT_SELECTION_STRATEGY
+}
+
+/**
+ * Normalise the per-provider selection strategy map.
+ *
+ * Sparse on purpose (matching `disabledModels` and `permanentLocks`): only explicit
+ * non-default opt-in strategies (`round-robin` / `quota-aware`) are persisted, so
+ * existing documents and users who never opt in stay strictly on manual drag order.
+ *
+ * @param {unknown} raw
+ * @returns {Record<string, 'round-robin' | 'quota-aware'>}
+ */
+export function normalizeSelectionStrategies(raw) {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  /** @type {Record<string, 'round-robin' | 'quota-aware'>} */
+  const out = {}
+  for (const [provider, value] of Object.entries(raw)) {
+    if (provider.length === 0) continue
+    const strategy = normalizeSelectionStrategy(value)
+    if (strategy !== DEFAULT_SELECTION_STRATEGY) out[provider] = strategy
+  }
+  return out
+}
+
+/**
  * An in-memory-first account index with whole-document persistence.
  *
  * The storage port is injected as three functions rather than a class, because that is
@@ -296,6 +344,8 @@ export class AccountIndexStore {
     this.disabledModels = {}
     /** @type {Record<string, true>} */
     this.permanentLocks = {}
+    /** @type {Record<string, 'round-robin' | 'quota-aware'>} */
+    this.selectionStrategies = {}
     this.gatewayEnabled = true
     /** @type {string[]} */
     this.providerOrder = []
@@ -333,6 +383,7 @@ export class AccountIndexStore {
     } else {
       this.permanentLocks = normalizePermanentLocks(state.permanentLocks)
     }
+    this.selectionStrategies = normalizeSelectionStrategies(state.selectionStrategies)
     this.gatewayEnabled = normalizeGatewayEnabled(state.gatewayEnabled)
     this.providerOrder = normalizeProviderOrder(state.providerOrder)
   }
@@ -357,6 +408,7 @@ export class AccountIndexStore {
         disabledModels: this.disabledModels,
         permanentLocks: this.permanentLocks,
         loomyPermanentLocked: this.permanentLocks.loomy === true,
+        selectionStrategies: this.selectionStrategies,
         gatewayEnabled: this.gatewayEnabled,
         providerOrder: this.providerOrder,
       })
@@ -428,6 +480,23 @@ export class AccountIndexStore {
   }
 
   /**
+   * Effective selection strategy for a provider (`priority` unless explicitly opted in).
+   *
+   * @param {string} provider
+   * @returns {'priority' | 'round-robin' | 'quota-aware'}
+   */
+  getSelectionStrategy(provider) {
+    this.ensureLoaded()
+    return this.selectionStrategies[provider] ?? DEFAULT_SELECTION_STRATEGY
+  }
+
+  /** @returns {Record<string, 'round-robin' | 'quota-aware'>} */
+  selectionStrategiesSnapshot() {
+    this.ensureLoaded()
+    return { ...this.selectionStrategies }
+  }
+
+  /**
    * A detached copy of the persisted state, for backup export.
    *
    * Deep-copies the blacklist because a shallow copy would share the inner
@@ -445,6 +514,7 @@ export class AccountIndexStore {
       disabledModels,
       permanentLocks: { ...this.permanentLocks },
       loomyPermanentLocked: this.permanentLocks.loomy === true,
+      selectionStrategies: { ...this.selectionStrategies },
       gatewayEnabled: this.gatewayEnabled,
       providerOrder: [...this.providerOrder],
     }
@@ -710,6 +780,32 @@ export class AccountIndexStore {
     await this.queueSave()
   }
 
+  /**
+   * Persist an explicit opt-in selection strategy for a provider.
+   *
+   * Reverting to `priority` deletes the key instead of storing the default, matching
+   * `setModelDisabled` and `setPermanentLocked`. No-op when unchanged.
+   *
+   * @param {string} provider
+   * @param {unknown} strategy
+   */
+  async setSelectionStrategy(provider, strategy) {
+    if (typeof provider !== 'string' || provider.length === 0) return
+    this.ensureLoaded()
+    const normalized = normalizeSelectionStrategy(strategy)
+    const current = this.selectionStrategies[provider] ?? DEFAULT_SELECTION_STRATEGY
+    if (current === normalized) return
+    const next = { ...this.selectionStrategies }
+    if (normalized === DEFAULT_SELECTION_STRATEGY) delete next[provider]
+    else next[provider] = normalized
+    this.selectionStrategies = next
+    if (!this.persistent) {
+      this.warn('[accounts] no persistent backend; the selection strategy is session-only')
+      return
+    }
+    await this.queueSave()
+  }
+
   // ── bulk replace (backup import) ─────────────────────────────────────────
 
   /**
@@ -719,19 +815,24 @@ export class AccountIndexStore {
    * first: unusable rows are dropped rather than admitted and left to fail later at
    * selection time, where the message would be much worse.
    *
-   * An absent `permanentLocks` keeps the current value instead of clearing it —
-   * importing an older backup that predates the field must not silently unlock credits.
+   * An absent `permanentLocks` or `selectionStrategies` keeps the current value instead
+   * of clearing it — importing an older backup that predates either field must not
+   * silently unlock credits or discard opted-in strategies.
    *
    * @param {unknown} accounts
    * @param {unknown} disabledModels
    * @param {unknown} [permanentLocks]
+   * @param {unknown} [selectionStrategies]
    */
-  async replaceAll(accounts, disabledModels, permanentLocks) {
+  async replaceAll(accounts, disabledModels, permanentLocks, selectionStrategies) {
     this.accounts = Array.isArray(accounts)
       ? accounts.map(row => normalizeAccountRow(row, this.now())).filter(row => row !== null)
       : []
     this.disabledModels = normalizeDisabledModels(disabledModels)
     if (permanentLocks !== undefined) this.permanentLocks = normalizePermanentLocks(permanentLocks)
+    if (selectionStrategies !== undefined) {
+      this.selectionStrategies = normalizeSelectionStrategies(selectionStrategies)
+    }
     this.loaded = true
     await this.queueSave()
   }

@@ -357,6 +357,7 @@ const suites = [
   ['native-channel-preferences', '../src/plugin-platform/tests/channel-preferences.test.mjs', []],
   ['native-quota-center', '../src/plugin-platform/tests/quota-center.test.mjs', []],
   ['account-selector', 'account-selector-test.mjs', []],
+  ['account-selection-strategy', 'account-selection-strategy-test.mjs', []],
   ['gateway-image', 'gateway-image-test.mjs', []],
   ['gateway-keys', 'gateway-keys-test.mjs', []],
   ['gateway-key-forward', 'gateway-key-forward-test.mjs', []],

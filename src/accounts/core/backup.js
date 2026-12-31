@@ -27,7 +27,7 @@
  * @module src/accounts/core/backup
  */
 
-import { normalizePermanentLocks, normalizeProviderOrder } from './index-store.js'
+import { normalizePermanentLocks, normalizeProviderOrder, normalizeSelectionStrategies } from './index-store.js'
 
 /** Payload format marker. */
 export const BACKUP_FORMAT = 'channel-pack/backup'
@@ -82,6 +82,10 @@ export function assertBackupPayload(value) {
     && (typeof value.permanentLocks !== 'object' || Array.isArray(value.permanentLocks))) {
     throw new BackupFormatError('backup permanentLocks field is invalid')
   }
+  if (value.selectionStrategies !== undefined
+    && (typeof value.selectionStrategies !== 'object' || value.selectionStrategies === null || Array.isArray(value.selectionStrategies))) {
+    throw new BackupFormatError('backup selectionStrategies field is invalid')
+  }
 }
 
 /**
@@ -92,7 +96,7 @@ export function assertBackupPayload(value) {
  * export would leave the user with nothing.
  *
  * @param {object} spec
- * @param {{ snapshot: () => any, permanentLocksSnapshot: () => Record<string, true> }} spec.index
+ * @param {{ snapshot: () => any, permanentLocksSnapshot: () => Record<string, true>, selectionStrategiesSnapshot?: () => Record<string, 'round-robin' | 'quota-aware'> }} spec.index
  * @param {{ resolve: (ref: string) => Promise<{ value: string } | undefined> }} spec.credentials
  * @param {(ref: string) => string} spec.credentialRef - wraps a raw ref name for the store
  * @param {() => number} [spec.now]
@@ -113,6 +117,9 @@ export async function exportBackup({ index, credentials, credentialRef, now = ()
     }
   }
   const locks = normalizePermanentLocks(index.permanentLocksSnapshot())
+  const strategies = typeof index.selectionStrategiesSnapshot === 'function'
+    ? normalizeSelectionStrategies(index.selectionStrategiesSnapshot())
+    : undefined
   return {
     payload: {
       format: BACKUP_FORMAT,
@@ -126,6 +133,7 @@ export async function exportBackup({ index, credentials, credentialRef, now = ()
       // with the table would show the user a lock state that is not real.
       permanentLocks: locks,
       loomyPermanentLocked: locks.loomy === true,
+      ...(strategies === undefined ? {} : { selectionStrategies: strategies }),
     },
     warnings,
   }
@@ -156,6 +164,20 @@ export function locksFromPayload(payload) {
     return payload.loomyPermanentLocked ? { loomy: true } : {}
   }
   return undefined
+}
+
+/**
+ * Derive the per-provider selection strategy table from a backup payload.
+ *
+ * Absent stays `undefined` so importing an older backup never wipes strategies the
+ * user opted into on this install.
+ *
+ * @param {Record<string, unknown>} payload
+ * @returns {Record<string, 'round-robin' | 'quota-aware'> | undefined}
+ */
+export function strategiesFromPayload(payload) {
+  if (payload.selectionStrategies === undefined) return undefined
+  return normalizeSelectionStrategies(payload.selectionStrategies)
 }
 
 /**
@@ -193,7 +215,7 @@ function accountRows(accounts) {
  *
  * @param {object} spec
  * @param {{ set: (ref: string, value: string) => Promise<void> }} spec.credentials
- * @param {{ replaceAll: (accounts: unknown, disabledModels: unknown, locks: unknown) => Promise<void> }} spec.index
+ * @param {{ replaceAll: (accounts: unknown, disabledModels: unknown, locks: unknown, strategies?: unknown) => Promise<void> }} spec.index
  * @param {(ref: string) => string} spec.credentialRef
  * @param {unknown} spec.payload
  * @param {() => number} [spec.now]
@@ -215,7 +237,12 @@ export async function importBackup({ credentials, index, credentialRef, payload,
       skipped.push(refName)
     }
   }
-  await index.replaceAll(payload.accounts, payload.disabledModels, locksFromPayload(payload))
+  await index.replaceAll(
+    payload.accounts,
+    payload.disabledModels,
+    locksFromPayload(payload),
+    strategiesFromPayload(payload),
+  )
 
   const at = now()
   const rows = accountRows(payload.accounts)

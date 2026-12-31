@@ -19,7 +19,182 @@
  * @module src/accounts/core/selection
  */
 
-import { normalizeRateLimits } from './index-store.js'
+import {
+  DEFAULT_SELECTION_STRATEGY,
+  SELECTION_STRATEGIES,
+  normalizeRateLimits,
+  normalizeSelectionStrategies,
+  normalizeSelectionStrategy,
+} from './index-store.js'
+
+export {
+  DEFAULT_SELECTION_STRATEGY,
+  SELECTION_STRATEGIES,
+  normalizeSelectionStrategies,
+  normalizeSelectionStrategy,
+}
+
+/**
+ * Bounded per-(provider, model) cursor for explicit `round-robin` rotation.
+ *
+ * Bounded by `maxKeys` so long-running processes with arbitrary model ids cannot
+ * grow memory without limit; touching a key refreshes its recency.
+ *
+ * @param {number} [maxKeys]
+ */
+export function createRoundRobinCursor(maxKeys = 512) {
+  const limit = Number.isSafeInteger(maxKeys) && maxKeys > 0 ? maxKeys : 512
+  /** @type {Map<string, string>} */
+  const lastByScope = new Map()
+  const scopeKey = (provider, modelId) => `${provider}\0${modelId}`
+  return {
+    /**
+     * @param {string} provider
+     * @param {string} [modelId]
+     * @returns {string | undefined}
+     */
+    get(provider, modelId = '') {
+      const key = scopeKey(provider, modelId)
+      const value = lastByScope.get(key)
+      if (value === undefined) return undefined
+      lastByScope.delete(key)
+      lastByScope.set(key, value)
+      return value
+    },
+    /**
+     * @param {string} provider
+     * @param {string} modelId
+     * @param {string} accountId
+     */
+    remember(provider, modelId, accountId) {
+      if (typeof provider !== 'string' || provider.length === 0) return
+      if (typeof accountId !== 'string' || accountId.length === 0) return
+      const key = scopeKey(provider, typeof modelId === 'string' ? modelId : '')
+      if (lastByScope.has(key)) lastByScope.delete(key)
+      else if (lastByScope.size >= limit) {
+        const oldest = lastByScope.keys().next().value
+        if (oldest !== undefined) lastByScope.delete(oldest)
+      }
+      lastByScope.set(key, accountId)
+    },
+    /**
+     * @param {string} [provider]
+     * @param {string} [modelId]
+     */
+    clear(provider, modelId) {
+      if (provider === undefined) {
+        lastByScope.clear()
+        return
+      }
+      if (modelId !== undefined) {
+        lastByScope.delete(scopeKey(provider, modelId))
+        return
+      }
+      const prefix = `${provider}\0`
+      for (const key of [...lastByScope.keys()]) {
+        if (key.startsWith(prefix)) lastByScope.delete(key)
+      }
+    },
+    get size() {
+      return lastByScope.size
+    },
+  }
+}
+
+/** @param {unknown} value */
+function trustedQuotaValue(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+/**
+ * Order already-eligible candidates according to an explicit opt-in strategy.
+ *
+ * - `priority` (default): returns a shallow copy in the user's exact manual drag order.
+ * - `round-robin`: rotates candidates to start strictly after `lastAccountId` along the
+ *   provider's manual order ring (so if the previous account entered cooldown or was
+ *   excluded, rotation advances to the next candidate instead of restarting at index 0).
+ * - `quota-aware`: 3-tier fail-open ordering — known positive quota descending, then
+ *   unknown quota in manual order, then known zero quota in manual order. Never
+ *   fabricates quota for channels that do not expose a trusted balance reading.
+ *
+ * @param {readonly Record<string, any>[]} candidates
+ * @param {string} [strategy]
+ * @param {{
+ *   provider?: string,
+ *   modelId?: string,
+ *   lastAccountId?: string,
+ *   cursor?: { get: (provider: string, modelId?: string) => string | undefined },
+ *   allProviderAccounts?: readonly Record<string, any>[],
+ *   getQuota?: (entry: Record<string, any>, modelId: string) => unknown,
+ *   quotas?: ReadonlyMap<string, unknown> | Record<string, unknown>,
+ * }} [context]
+ * @returns {Array<Record<string, any>>}
+ */
+export function orderCandidates(candidates, strategy = DEFAULT_SELECTION_STRATEGY, context = {}) {
+  if (candidates.length <= 1) return [...candidates]
+  const mode = normalizeSelectionStrategy(strategy)
+  if (mode === DEFAULT_SELECTION_STRATEGY) return [...candidates]
+
+  if (mode === 'round-robin') {
+    const lastId = typeof context?.lastAccountId === 'string' && context.lastAccountId.length > 0
+      ? context.lastAccountId
+      : context?.cursor?.get?.(context?.provider ?? '', context?.modelId ?? '')
+    if (typeof lastId !== 'string' || lastId.length === 0) return [...candidates]
+
+    const directIndex = candidates.findIndex(entry => entry.id === lastId)
+    if (directIndex !== -1) {
+      const start = (directIndex + 1) % candidates.length
+      return [...candidates.slice(start), ...candidates.slice(0, start)]
+    }
+
+    // If the previously selected account is currently cooling down, disabled, or excluded,
+    // use the provider's full manual-order ring so rotation still advances smoothly past it.
+    const ring = Array.isArray(context?.allProviderAccounts) ? context.allProviderAccounts : undefined
+    if (ring !== undefined) {
+      const ringIndex = ring.findIndex(entry => entry.id === lastId)
+      if (ringIndex !== -1) {
+        const eligibleIds = new Set(candidates.map(entry => entry.id))
+        for (let offset = 1; offset < ring.length; offset += 1) {
+          const nextId = ring[(ringIndex + offset) % ring.length]?.id
+          if (eligibleIds.has(nextId)) {
+            const pivot = candidates.findIndex(entry => entry.id === nextId)
+            if (pivot > 0) return [...candidates.slice(pivot), ...candidates.slice(0, pivot)]
+            break
+          }
+        }
+      }
+    }
+    return [...candidates]
+  }
+
+  // `quota-aware`: 3-tier fail-open ordering preserving manual drag order on ties/unknowns.
+  const modelId = typeof context?.modelId === 'string' ? context.modelId : ''
+  const resolveQuota = entry => {
+    if (typeof context?.getQuota === 'function') {
+      try {
+        return trustedQuotaValue(context.getQuota(entry, modelId))
+      } catch {
+        return undefined
+      }
+    }
+    if (context?.quotas instanceof Map) return trustedQuotaValue(context.quotas.get(entry.id))
+    if (context?.quotas && typeof context.quotas === 'object' && Object.prototype.hasOwnProperty.call(context.quotas, entry.id)) {
+      return trustedQuotaValue(/** @type {Record<string, unknown>} */ (context.quotas)[entry.id])
+    }
+    return undefined
+  }
+
+  return candidates
+    .map((entry, index) => ({ entry, index, quota: resolveQuota(entry) }))
+    .sort((left, right) => {
+      const leftTier = left.quota === undefined ? 1 : left.quota > 0 ? 0 : 2
+      const rightTier = right.quota === undefined ? 1 : right.quota > 0 ? 0 : 2
+      if (leftTier !== rightTier) return leftTier - rightTier
+      if (leftTier === 0 && left.quota !== right.quota) return right.quota - left.quota
+      return left.index - right.index
+    })
+    .map(item => item.entry)
+}
 
 /**
  * Is this account cooling down for the given model right now?
@@ -41,7 +216,8 @@ export function isCoolingDown(entry, modelId, now) {
 }
 
 /**
- * The candidates that could serve this request, in manual order.
+ * The candidates that could serve this request, in manual order by default or ordered
+ * by an explicit opt-in strategy (`round-robin` / `quota-aware`).
  *
  * Three filters, in this order: right provider, enabled, not cooling down for this
  * model. `exclude` exists because rotation has to be able to ask for "the next one":
@@ -54,13 +230,33 @@ export function isCoolingDown(entry, modelId, now) {
  * @param {string} modelId
  * @param {number} now
  * @param {ReadonlySet<string>} [exclude]
+ * @param {{
+ *   strategy?: string,
+ *   lastAccountId?: string,
+ *   cursor?: { get: (provider: string, modelId?: string) => string | undefined, remember?: (provider: string, modelId: string, accountId: string) => void },
+ *   advanceCursor?: boolean,
+ *   getQuota?: (entry: Record<string, any>, modelId: string) => unknown,
+ *   quotas?: ReadonlyMap<string, unknown> | Record<string, unknown>,
+ * }} [options]
  * @returns {Array<Record<string, any>>}
  */
-export function selectCandidates(accounts, provider, modelId, now, exclude) {
-  return accounts.filter(entry => entry.provider === provider
-    && entry.enabled !== false
+export function selectCandidates(accounts, provider, modelId, now, exclude, options) {
+  const providerRows = accounts.filter(entry => entry.provider === provider)
+  const eligible = providerRows.filter(entry => entry.enabled !== false
     && (exclude === undefined || !exclude.has(entry.id))
     && !isCoolingDown(entry, modelId, now))
+  if (options === undefined) return eligible
+  const strategy = normalizeSelectionStrategy(options.strategy)
+  const ordered = orderCandidates(eligible, strategy, {
+    ...options,
+    provider,
+    modelId,
+    allProviderAccounts: providerRows,
+  })
+  if (strategy === 'round-robin' && options.advanceCursor === true && ordered.length > 0) {
+    options.cursor?.remember?.(provider, modelId, ordered[0].id)
+  }
+  return ordered
 }
 
 /**
