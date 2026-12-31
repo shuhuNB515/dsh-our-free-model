@@ -354,6 +354,31 @@ function isLoopbackIp(ip) {
 }
 
 /**
+ * Resolve the bind address for `startForwardServer`.
+ *
+ * Defaults to `resolveLoopbackBind` so settings or callers can never slip a
+ * routable bind past the loopback-only fence. Callers that explicitly opt in
+ * (`allowNonLoopback: true`, with caller-enforced authentication) may bind a
+ * specific IP or wildcard interface (`0.0.0.0`, `::`).
+ */
+export async function resolveForwardBind(host, { allowNonLoopback = false, lookup = dns.promises.lookup } = {}) {
+  if (!allowNonLoopback) return resolveLoopbackBind(host, { lookup })
+  const value = String(host ?? '').trim() || '127.0.0.1'
+  const literal = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value
+  if (net.isIP(literal)) return literal
+  let addresses
+  try {
+    addresses = await lookup(literal, { all: true, verbatim: true })
+  } catch (error) {
+    throw new Error(`could not resolve the forward bind host "${value}" (${error?.message ?? error})`)
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    throw new Error(`the forward bind host "${value}" resolved to no address`)
+  }
+  return addresses[0].address
+}
+
+/**
  * Read a failed `listen` into something a settings page can show.
  *
  * `EACCES` is the interesting one. On Windows a port already owned by a
@@ -477,7 +502,7 @@ export async function bindForwardPort(server, { address, port, attempts = BIND_A
  *   policy override for a principal; defaults to the `gateway-keys` scope/model rules.
  * @returns {Promise<{server: http.Server, port: number, close: () => Promise<void>}>}
  */
-export async function startForwardServer({ config, complete, modelRows, log = () => {}, onTrace = () => {}, heartbeatMs = SSE_HEARTBEAT_MS, optimize = null, health = () => ({ ok: true, service: 'our-free-model' }), handleRequest, media, embeddings = null, authenticate = null, authorize = null, gatewayAdmit = null, gatewaySettle = null, onGatewayUsage = null, tls = null }) {
+export async function startForwardServer({ config, complete, modelRows, log = () => {}, onTrace = () => {}, heartbeatMs = SSE_HEARTBEAT_MS, optimize = null, health = () => ({ ok: true, service: 'our-free-model' }), handleRequest, media, embeddings = null, authenticate = null, authorize = null, gatewayAdmit = null, gatewaySettle = null, onGatewayUsage = null, tls = null, allowNonLoopback = false }) {
   const handler = (req, res) => {
     const trace = traceRequest(req, res, 'forward', onTrace)
     void handle(req, res, trace).catch(error => {
@@ -500,6 +525,24 @@ export async function startForwardServer({ config, complete, modelRows, log = ()
   const server = tls ? https.createServer({ key: tls.key, cert: tls.cert }, handler) : http.createServer(handler)
 
   async function handle(req, res, trace) {
+    // Minimal unauthenticated liveness endpoint for container/FPK probes.
+    // Deliberately answers before management fences, auth, and the inference
+    // enabled gate, and exposes no version, key, or capability metadata.
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      let probePath = ''
+      try { probePath = new URL(req.url ?? '/', 'http://localhost').pathname.replace(/\/+$/, '') || '/' } catch {}
+      if (probePath === '/healthz') {
+        const body = JSON.stringify({ ok: true })
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(body),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        })
+        res.end(req.method === 'HEAD' ? undefined : body)
+        return
+      }
+    }
     if (handleRequest && await handleRequest(req, res)) return
     const url = new URL(req.url ?? '/', 'http://localhost')
     const path = url.pathname.replace(/\/+$/, '') || '/'
@@ -800,9 +843,10 @@ export async function startForwardServer({ config, complete, modelRows, log = ()
   }
 
   // Resolve before listen so a hostile hosts file cannot slip a routable bind
-  // past the loopback-only rule. The reported `host` below stays the configured
-  // spelling: the settings reconciliation compares it, not the resolved IP.
-  const bindAddress = await resolveLoopbackBind(config().host)
+  // past the loopback-only rule unless the caller explicitly opted in. The
+  // reported `host` below stays the configured spelling: settings reconciliation
+  // compares it, not the resolved IP.
+  const bindAddress = await resolveForwardBind(config().host, { allowNonLoopback })
   const requestedPort = Number.isFinite(Number(config().port)) ? Math.trunc(Number(config().port)) : 0
   const bound = await bindForwardPort(server, { address: bindAddress, port: requestedPort, log: message => log(`bind: ${message}`) })
   server.on('error', error => log(`listener error: ${error?.message ?? error}`))

@@ -291,6 +291,7 @@ const suites = [
   ['leaderboard-ui', 'leaderboard-ui-test.mjs', []],
   ['standalone-management', 'standalone-management-test.mjs', []],
   ['standalone-management-transport', 'standalone-management-transport-test.mjs', []],
+  ['standalone-non-loopback-security', 'standalone-non-loopback-security-test.mjs', []],
   ['market-stats', '../packages/market-service/tests/market-stats.test.mjs', []],
   ['standalone-lan', 'standalone-lan-test.mjs', []],
   ['standalone-health', 'standalone-health-test.mjs', []],

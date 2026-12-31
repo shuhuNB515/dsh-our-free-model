@@ -205,6 +205,89 @@ function isDesktopRelayReferer(value) {
   }
 }
 
+/**
+ * Normalize an explicit allowlist of browser origins (`http://` or `https://`)
+ * accepted by non-loopback management binds (e.g. behind a TLS reverse proxy).
+ *
+ * @param {string|Iterable<string>|undefined|null} origins
+ * @returns {Set<string>}
+ */
+export function normalizeAllowedOrigins(origins) {
+  const result = new Set()
+  if (origins === undefined || origins === null) return result
+  const entries = typeof origins === 'string'
+    ? origins.split(',').map(item => item.trim()).filter(Boolean)
+    : Array.isArray(origins) || (typeof origins?.[Symbol.iterator] === 'function')
+      ? [...origins]
+      : null
+  if (entries === null) throw new TypeError('allowedOrigins must be a string or an iterable of origin strings')
+  for (const raw of entries) {
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      throw new TypeError('each allowedOrigin must be a non-empty http(s) origin')
+    }
+    let parsed
+    try {
+      parsed = new URL(raw.trim())
+    } catch {
+      throw new TypeError(`invalid allowedOrigin: ${raw}`)
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== ''
+      || parsed.username !== '' || parsed.password !== '') {
+      throw new TypeError(`allowedOrigin must be a bare http(s) origin without path, query, fragment or credentials: ${raw}`)
+    }
+    result.add(parsed.origin)
+  }
+  return result
+}
+
+/**
+ * Structural Origin/Referer/CSRF fence for explicit opt-in non-loopback binds.
+ *
+ * Unlike `structuralRejection`, this allows non-loopback `Host` headers and
+ * explicitly allowlisted reverse-proxy origins (`allowedOrigins`), while still
+ * refusing malformed `Host`, cross-site fetches, mismatched `Origin`/`Referer`,
+ * and state-mutating browser requests that omit same-origin proof.
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {{allowedOrigins?: Set<string>, requireOriginForMutation?: boolean}} [options]
+ * @returns {number|undefined}
+ */
+export function remoteStructuralRejection(req, { allowedOrigins = new Set(), requireOriginForMutation = false } = {}) {
+  const defaultScheme = req.socket?.encrypted === true ? 'https' : 'http'
+  const host = authorityOf(req.headers.host, defaultScheme)
+  if (host === null) return 403
+  const site = String(req.headers['sec-fetch-site'] ?? '').toLowerCase()
+  if (site === 'cross-site') return 403
+
+  const originMatches = authority => {
+    if (authority.scheme === host.scheme && authority.hostname === host.hostname && authority.port === host.port) {
+      return true
+    }
+    const defaultPort = authority.scheme === 'https' ? '443' : '80'
+    const canonical = `${authority.scheme}://${authority.hostname}${authority.port === defaultPort ? '' : `:${authority.port}`}`
+    return allowedOrigins.has(canonical)
+  }
+
+  let sawOriginOrReferer = false
+  for (const header of ['origin', 'referer']) {
+    const raw = req.headers[header]
+    if (raw === undefined) continue
+    if (typeof raw !== 'string' || raw.trim() === '') return 403
+    const trimmed = raw.trim()
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) return 403
+    const authority = authorityOf(trimmed)
+    if (authority === null || !originMatches(authority)) return 403
+    sawOriginOrReferer = true
+  }
+
+  const method = String(req.method ?? 'GET').toUpperCase()
+  if (requireOriginForMutation && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    if (!sawOriginOrReferer && site !== 'same-origin') return 403
+  }
+  return undefined
+}
+
 /** Split a Host/Origin/Referer value into {scheme, hostname, port}, defaulting the port. */
 function authorityOf(value, defaultScheme) {
   if (typeof value !== 'string' || value.trim() === '') return null

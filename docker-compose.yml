@@ -1,0 +1,51 @@
+# Hardened Docker Compose deployment for Our Free Model Standalone (Issue #216).
+#
+# Usage:
+#   export OFM_ADMIN_TOKEN="$(openssl rand -base64 32)"
+#   docker compose up -d
+#
+# By default the host port binds 127.0.0.1:18900 only. To expose via a reverse
+# proxy (Nginx/Caddy/NAS/fnOS), configure OFM_ALLOWED_ORIGINS with the exact
+# external https:// origin(s) so management CSRF/Origin checks accept them.
+
+services:
+  our-free-model:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: our-free-model-standalone:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18900:18900"
+    environment:
+      OFM_HOME: /data
+      OFM_HOST: "0.0.0.0"
+      OFM_PORT: "18900"
+      OFM_ALLOW_NON_LOOPBACK: "1"
+      OFM_ADMIN_TOKEN: "${OFM_ADMIN_TOKEN:?Set OFM_ADMIN_TOKEN (min 24 chars) before starting}"
+      # Optional comma-separated reverse-proxy origins, e.g. https://ofm.example.com
+      OFM_ALLOWED_ORIGINS: "${OFM_ALLOWED_ORIGINS:-}"
+    volumes:
+      - ofm-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:' + (process.env.OFM_PORT || '18900') + '/healthz', { signal: AbortSignal.timeout(4000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ofm-data:

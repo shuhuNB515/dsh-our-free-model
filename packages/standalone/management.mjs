@@ -13,7 +13,7 @@ import { createLocalModels } from '../../src/local-models.js'
 import { EAC_PAUSED, pausedProvider, pausedSelection, eacUnavailable } from '../../src/eac-compat.js'
 import { postAggregateStreamed, freshEacAuthorization, visibleModelRows } from '../../src/aggregate.js'
 import { eacModelPreview } from '../../src/providers/index.js'
-import { structuralRejection } from '../../src/trust.js'
+import { structuralRejection, remoteStructuralRejection } from '../../src/trust.js'
 import { workbenchHttpFailure, serveCandidateRpc, isCandidatePageResource } from '../../src/plugin-platform/dist/host.mjs'
 import { openLoginTerminal } from './login-terminal.mjs'
 import {
@@ -428,13 +428,19 @@ function outletMask(raw) {
 }
 
 /** 管理读写要求鉴权；登录恢复仅允许同源页面触发固定本机动作。 */
-export function createManagement({ stores, runtime, channels, eac, leaderboard, readAccess = () => eac?.cached?.(), subscriptions, workbenchOptions, magpieEngine, magpieModels, optionalWorkbench, extensions, marketStatsClient, nativeCandidate, nativeChannels = () => [], onEngineStarted, onSubscriptionsChanged, info, onSettingsChanged, loginTerminal = openLoginTerminal, media, localHub, desktopPlatform = process.platform, desktopArch = process.arch, logger = console }) {
+export function createManagement({ stores, runtime, channels, eac, leaderboard, readAccess = () => eac?.cached?.(), subscriptions, workbenchOptions, magpieEngine, magpieModels, optionalWorkbench, extensions, marketStatsClient, nativeCandidate, nativeChannels = () => [], onEngineStarted, onSubscriptionsChanged, info, onSettingsChanged, loginTerminal = openLoginTerminal, media, localHub, desktopPlatform = process.platform, desktopArch = process.arch, logger = console, nonLoopback = false, adminToken = '', allowedOrigins = new Set() }) {
+  if (nonLoopback && (typeof adminToken !== 'string' || adminToken.trim().length < 24)) {
+    throw new TypeError('non-loopback management requires an explicit adminToken of at least 24 characters')
+  }
+  const effectiveAdminToken = nonLoopback ? adminToken.trim() : ''
   // `desktopPlatform`/`desktopArch` are threaded from the caller instead of read
   // from `process` so the Windows-only update flow stays exercisable on a test
   // runner that is neither (`desktop-update.mjs` already takes them this way).
   const desktopUpdate = createDesktopUpdater({ dataDir: info().dataDir, version: process.env.OFM_DESKTOP_VERSION, platform: desktopPlatform, arch: desktopArch })
   const leaderboardApi = createLeaderboardApi(leaderboard)
-  let bootstrap = { token: crypto.randomBytes(32).toString('base64url'), until: Date.now() + BOOTSTRAP_MS }
+  // On non-loopback binds, never mint a URL-fragment bootstrap credential;
+  // operators authenticate explicitly with the configured admin token.
+  let bootstrap = nonLoopback ? null : { token: crypto.randomBytes(32).toString('base64url'), until: Date.now() + BOOTSTRAP_MS }
   const sessions = new Map()
   const privilegedSessions = new Set()
   let cookieName
@@ -491,15 +497,22 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
     // rewrite the map on every request.
     if (renewed - until > 60_000) sessions.set(id, renewed)
   }
+  const bearerTokenOf = req => /^Bearer (.+)$/i.exec(String(req.headers.authorization ?? ''))?.[1]
   const authenticated = req => {
-    const bearer = /^Bearer (.+)$/i.exec(String(req.headers.authorization ?? ''))?.[1]
-    if (matches(bearer, stores.settings.get().forwardKey)) return true
+    const bearer = bearerTokenOf(req)
+    if (nonLoopback) {
+      // Non-loopback binds isolate management strictly from inference/LAN keys.
+      if (matches(bearer, effectiveAdminToken)) return true
+    } else if (matches(bearer, stores.settings.get().forwardKey)) {
+      return true
+    }
     pruneSessions()
     const id = cookie(req)
     touchSession(id)
     return sessions.has(id)
   }
   const sessionAuthenticated = req => {
+    if (nonLoopback && matches(bearerTokenOf(req), effectiveAdminToken)) return true
     pruneSessions()
     const id = cookie(req)
     touchSession(id)
@@ -762,6 +775,9 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
     const method = req.method ?? 'GET'
     const reply = (statusCode, payload, headers) => json(res, statusCode, payload, headers)
     if (method === 'POST' && pathname === `${PREFIX}/login/terminal`) {
+      if (nonLoopback) {
+        throw fail(403, msg(req, '非本机绑定模式下已禁用本机终端登录，请使用管理员令牌登录', 'Local terminal login is disabled on non-loopback binds; sign in with the admin token'))
+      }
       // 此入口发生在登录前，必须有浏览器的同源 Origin，拒绝跨站和无来源调用。
       // Compare host, not scheme: the same listener may be HTTP or HTTPS, and a
       // hard-coded `http://` origin rejected every login from an HTTPS page.
@@ -786,6 +802,22 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
     }
     if (method === 'POST' && pathname === `${PREFIX}/session`) {
       const body = await readBody(req)
+      const secureAttr = req.socket?.encrypted === true ? '; Secure' : ''
+      if (nonLoopback) {
+        const presented = typeof body.adminToken === 'string' ? body.adminToken : body.key
+        if (!matches(presented, effectiveAdminToken)) {
+          throw fail(401, msg(req, '管理员令牌不正确', 'Admin token is incorrect'))
+        }
+        pruneSessions()
+        if (sessions.size >= 64) throw fail(429, msg(req, '管理会话过多，请稍后重试', 'Too many management sessions; retry later'))
+        const id = crypto.randomBytes(32).toString('base64url')
+        sessions.set(id, Date.now() + SESSION_MS)
+        privilegedSessions.add(id)
+        json(res, 200, { ok: true }, {
+          'set-cookie': `${cookieName}=${id}; Path=${PREFIX}; HttpOnly; SameSite=Strict${secureAttr}; Max-Age=${SESSION_MS / 1000}`,
+        })
+        return
+      }
       const validBootstrap = bootstrap !== null && bootstrap.until > Date.now() && matches(body.bootstrapToken, bootstrap.token)
       const validManagementKey = matches(body.key, stores.settings.get().managementKey)
       if (!validBootstrap && !validManagementKey && !matches(body.key, stores.settings.get().forwardKey)) throw fail(401, msg(req, '登录链接已失效或登录令牌不正确', 'Login link expired or login token incorrect'))
@@ -808,7 +840,7 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
       sessions.set(id, Date.now() + SESSION_MS)
       if (validBootstrap || validManagementKey) privilegedSessions.add(id)
       json(res, 200, { ok: true }, {
-        'set-cookie': `${cookieName}=${id}; Path=${PREFIX}; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}`,
+        'set-cookie': `${cookieName}=${id}; Path=${PREFIX}; HttpOnly; SameSite=Strict${secureAttr}; Max-Age=${SESSION_MS / 1000}`,
       })
       return
     }
@@ -1432,7 +1464,11 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
     } else if (method === 'POST' && pathname === `${PREFIX}/lan/key/rotate`) {
       const body = await readBody(req)
       if (body.confirm !== true || Object.keys(body).length !== 1) throw fail(400, 'LAN key rotation requires only confirm: true')
-      persist({ standaloneLanKey: generateKey() })
+      let nextLanKey = generateKey()
+      while (nextLanKey === stores.settings.get().forwardKey || (effectiveAdminToken !== '' && matches(nextLanKey, effectiveAdminToken))) {
+        nextLanKey = generateKey()
+      }
+      persist({ standaloneLanKey: nextLanKey })
       json(res, 200, { key: stores.settings.get().standaloneLanKey })
     } else if (method === 'GET' && pathname === `${PREFIX}/key`) {
       json(res, 200, { key: stores.settings.get().forwardKey })
@@ -1440,7 +1476,11 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
       const body = await readBody(req)
       if (body.confirm !== true) throw fail(400, msg(req, '请确认轮换 API Key', 'Confirm API key rotation'))
       const id = cookie(req)
-      persist({ forwardKey: generateKey() })
+      let nextForwardKey = generateKey()
+      while (nextForwardKey === stores.settings.get().standaloneLanKey || (effectiveAdminToken !== '' && matches(nextForwardKey, effectiveAdminToken))) {
+        nextForwardKey = generateKey()
+      }
+      persist({ forwardKey: nextForwardKey })
       // 仅当前管理会话保留；旧密钥与其他会话立即失效。
       const until = sessions.get(id)
       const privileged = privilegedSessions.has(id)
@@ -1514,6 +1554,7 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
     // login link, without extending or persisting any management session.
     mintBootstrap() {
       if (closed) throw new Error('Management service is closed')
+      if (nonLoopback) throw new Error('Bootstrap URL login is disabled on non-loopback binds; sign in with the configured admin token')
       bootstrap = { token: crypto.randomBytes(32).toString('base64url'), until: Date.now() + BOOTSTRAP_MS }
       return `#login=${bootstrap.token}`
     },
@@ -1525,17 +1566,28 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
       const enginePluginAsset = ['GET', 'HEAD'].includes(req.method) && /^\/api\/management\/engine\/ui\/_magpie\/plugin\/[a-f0-9]{32}\/[^?]+$/.test(pathname)
       const nativePageAsset = ['GET', 'HEAD'].includes(req.method) && pathname.startsWith(`${PREFIX}/native/`) && isCandidatePageResource(pathname.slice(`${PREFIX}/native/`.length))
       if (!asset && !isApi) return false
-      // 不接受插件专用 dsh-app Referer；独立管理只允许本页面的 HTTP 来源。
       const referer = req.headers.referer
       const origin = req.headers.origin
-      const malformedSource = [referer, origin].some(value => {
-        if (value === undefined) return false
-        if (typeof value !== 'string') return true
-        try {
-          const parsed = new URL(value)
-          return !['http:', 'https:'].includes(parsed.protocol) || parsed.host !== req.headers.host
-        } catch { return true }
-      })
+      let sourceRejected = false
+      if (nonLoopback) {
+        const bearerAdmin = matches(bearerTokenOf(req), effectiveAdminToken)
+        const hasSessionCookie = Boolean(cookieName && cookie(req))
+        sourceRejected = remoteStructuralRejection(req, {
+          allowedOrigins,
+          requireOriginForMutation: !bearerAdmin && !asset && hasSessionCookie,
+        }) !== undefined
+      } else {
+        // 不接受插件专用 dsh-app Referer；独立管理只允许本页面的 HTTP/HTTPS 同源来源。
+        const malformedSource = [referer, origin].some(value => {
+          if (value === undefined) return false
+          if (typeof value !== 'string') return true
+          try {
+            const parsed = new URL(value)
+            return !['http:', 'https:'].includes(parsed.protocol) || parsed.host !== req.headers.host
+          } catch { return true }
+        })
+        sourceRejected = malformedSource || structuralRejection(req) !== undefined
+      }
       if (closed || !cookieName) json(res, 503, { error: msg(req, '服务正在停止或启动', 'Service is stopping or starting') })
       // A page asset is a capability URL: the sandboxed iframe has an opaque
       // origin and sends no session. It must be decided before both the
@@ -1547,8 +1599,10 @@ export function createManagement({ stores, runtime, channels, eac, leaderboard, 
           if (!res.destroyed && !res.headersSent) { const failure = workbenchHttpFailure(error); json(res, failure.status, { error: failure.error }) }
         }
       }
-      else if ((malformedSource || structuralRejection(req) !== undefined) && MEDIA_ROUTE.test(pathname)) mediaFailure(res, c10Fault('management_forbidden'))
-      else if (malformedSource || structuralRejection(req) !== undefined) json(res, 403, { error: msg(req, '管理接口仅允许本机同源访问', 'Management API allows only same-origin local access') })
+      else if (sourceRejected && MEDIA_ROUTE.test(pathname)) mediaFailure(res, c10Fault('management_forbidden'))
+      else if (sourceRejected) json(res, 403, { error: nonLoopback
+        ? msg(req, '管理接口拒绝跨站或未授权来源访问', 'Management API rejected cross-site or untrusted origin request')
+        : msg(req, '管理接口仅允许本机同源访问', 'Management API allows only same-origin local access') })
       else if (asset) {
         if (req.method !== 'GET' && req.method !== 'HEAD') json(res, 405, { error: msg(req, '资源仅支持 GET 或 HEAD', 'Resource supports only GET or HEAD') })
         else {

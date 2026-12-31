@@ -12,11 +12,11 @@ import { openAiMediaRows, publicModelRows as publicCoreModelRows } from '../../s
 import { createEacMultimodal } from '../../src/multimodal.js'
 import { createAudioHttp } from '../../src/audio-http.js'
 import { normalizeLocalBaseUrl } from '../../src/local-models.js'
-import { generateKey, rankLanAddresses, startForwardServer, startLanRelay } from '../../src/forward.js'
+import { generateKey, keyMatches, rankLanAddresses, startForwardServer, startLanRelay } from '../../src/forward.js'
 import { resolveTls, tlsPathsOf } from '../../src/tls.js'
 import { createEmbeddingsForward } from './embeddings-forward.mjs'
 import { setEacAccessReader, visibleModelRows } from '../../src/aggregate.js'
-import { isLoopbackHost } from '../../src/trust.js'
+import { isLoopbackHost, normalizeAllowedOrigins } from '../../src/trust.js'
 import { setFreeLaneProxies, setFreeLaneMaxTries, startEgressRelay, egressOutlet } from '../../src/egress.js'
 import { setEacSettingsReader } from '../../src/eac.js'
 import { createManagement } from './management.mjs'
@@ -166,6 +166,7 @@ export async function runCleanupSteps(steps) {
 /** 直接创建核心和 HTTP 服务，不加载插件入口、Cordis 或 DSH 凭据。 */
 export async function startStandalone({
   dataDir = resolveStandaloneDataDir(), host = '127.0.0.1', port,
+  allowNonLoopback = false, adminToken, allowedOrigins,
   logger = console, refresh = true, probe, lanEnabled, lanPort,
   startRelay = startLanRelay,
   workbenchOptions, subscriptionOptions,
@@ -177,7 +178,20 @@ export async function startStandalone({
   nativeCandidate, optionalWorkbenchOptions, c10, localHubOptions, isolateHubStorageFailure = false, backgroundLocalHub = false,
   eacAccess: eacAccessOverride, onStartupStage,
 } = {}) {
-  if (!isLoopbackHost(host)) throw new TypeError('the standalone service binds a loopback address only')
+  if (typeof allowNonLoopback !== 'boolean') throw new TypeError('allowNonLoopback must be a boolean')
+  if (typeof host !== 'string' || host.trim() === '' || /[\s\x00-\x1f\x7f]/.test(host)) {
+    throw new TypeError('host must be a valid bind address')
+  }
+  const normalizedHost = host.trim()
+  const nonLoopback = !isLoopbackHost(normalizedHost)
+  if (nonLoopback && !allowNonLoopback) {
+    throw new TypeError('the standalone service binds a loopback address only')
+  }
+  const normalizedAdminToken = typeof adminToken === 'string' ? adminToken.trim() : ''
+  if (nonLoopback && (normalizedAdminToken.length < 24 || /[\s\x00-\x1f\x7f]/.test(normalizedAdminToken))) {
+    throw new TypeError('non-loopback binds require an explicit adminToken of at least 24 non-whitespace characters (set --admin-token or OFM_ADMIN_TOKEN)')
+  }
+  const normalizedAllowedOrigins = normalizeAllowedOrigins(allowedOrigins)
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) throw new TypeError('dataDir must be an absolute path')
   // `auto` is an explicit opt-in for the sibling extension checkout. It keeps
   // the native product path independent from the optional Magpie workspace.
@@ -361,8 +375,13 @@ export async function startStandalone({
       if (stopped) return
       try {
         if (typeof value.standaloneLanKey !== 'string' || value.standaloneLanKey === '' ||
-            value.standaloneLanKey === value.forwardKey) {
-          settingsPersist({ standaloneLanKey: generateKey() })
+            value.standaloneLanKey === value.forwardKey ||
+            (nonLoopback && keyMatches(value.standaloneLanKey, normalizedAdminToken))) {
+          let nextLanKey = generateKey()
+          while (nextLanKey === value.forwardKey || (nonLoopback && keyMatches(nextLanKey, normalizedAdminToken))) {
+            nextLanKey = generateKey()
+          }
+          settingsPersist({ standaloneLanKey: nextLanKey })
         }
         // The shared relay targets IPv4 loopback. An IPv6 management bind needs
         // a separate inference-only loopback target, with no management handler.
@@ -520,11 +539,27 @@ export async function startStandalone({
     const requestedPort = port ?? (Number.isInteger(savedPort) && savedPort >= 0 && savedPort <= 65535 ? savedPort : 18900)
     const existingKey = settings.get().forwardKey
     const key = typeof existingKey === 'string' && existingKey !== '' ? existingKey : generateKey()
+    if (nonLoopback) {
+      if (keyMatches(normalizedAdminToken, key)) {
+        throw new Error('adminToken must be distinct from the local inference forwardKey')
+      }
+      const existingLanKey = settings.get().standaloneLanKey
+      if (typeof existingLanKey === 'string' && existingLanKey !== '' && keyMatches(normalizedAdminToken, existingLanKey)) {
+        throw new Error('adminToken must be distinct from the LAN relay key')
+      }
+    }
     const savedLanPort = settings.get().standaloneLanPort
+    let nextManagementKey = typeof settings.get().managementKey === 'string' && settings.get().managementKey !== ''
+      && settings.get().managementKey !== key
+      && (!nonLoopback || !keyMatches(settings.get().managementKey, normalizedAdminToken))
+      ? settings.get().managementKey
+      : generateKey()
+    while (nextManagementKey === key || (nonLoopback && keyMatches(nextManagementKey, normalizedAdminToken))) {
+      nextManagementKey = generateKey()
+    }
     settings.update({
       forwardKey: key,
-      managementKey: typeof settings.get().managementKey === 'string' && settings.get().managementKey !== ''
-        && settings.get().managementKey !== key ? settings.get().managementKey : generateKey(),
+      managementKey: nextManagementKey,
       standaloneLanEnabled: lanEnabled ?? settings.get().standaloneLanEnabled === true,
       standaloneLanPort: lanPort ?? (Number.isInteger(savedLanPort) && savedLanPort >= 0 && savedLanPort <= 65535 ? savedLanPort : 0),
       ...probe === undefined ? {} : { standaloneProbe: probe === true },
@@ -722,12 +757,14 @@ export async function startStandalone({
       listedModelRows: visibleRows,
       openAiModelRows: () => visibleModelRows(openAiMediaRows(runtime.publicModelRows(), runtime.state(), eacModels), readAccess(), runtime.state().catalog),
     }
+    const urlHost = normalizedHost.includes(':') && !normalizedHost.startsWith('[') ? `[${normalizedHost}]` : normalizedHost
+    const dialHost = normalizedHost === '0.0.0.0' ? '127.0.0.1' : (normalizedHost === '::' || normalizedHost === '[::]') ? '[::1]' : urlHost
     let unavailableHub
     let localHubReady
     localHub = createAsyncLocalHub({
       dataDir, logger, gateway: localGateway, localHubOptions,
       workbench: () => management?.workbench, library: () => management?.library,
-      agentOrigin: () => listener ? `${listener.secure ? 'https' : 'http'}://${host === '::1' ? '[::1]' : host}:${listener.port}` : null,
+      agentOrigin: () => listener ? `${listener.secure ? 'https' : 'http'}://${dialHost}:${listener.port}` : null,
       onReady: hub => {
         media.audio = createAudioHttp({ service: hub.createAudioAdapter(eacModels) })
         const mediaModule = hub.registry?.module?.('media')
@@ -745,6 +782,7 @@ export async function startStandalone({
       stores, runtime, channels, eac, leaderboard, readAccess, subscriptions, workbenchOptions, extensions, marketStatsClient,
       nativeCandidate: managementCandidate, nativeChannels: () => nativeChannelSnapshot?.list() ?? [],
       magpieEngine, magpieModels, optionalWorkbench, media,
+      nonLoopback, adminToken: normalizedAdminToken, allowedOrigins: normalizedAllowedOrigins,
       localHub: {
         async handleRequest(req, res, admission) {
           if (isolateHubStorageFailure && !backgroundLocalHub && !localHub.current && !unavailableHub) {
@@ -759,7 +797,7 @@ export async function startStandalone({
       onSubscriptionsChanged: () => runtime?.syncAggregateCatalog?.(),
       info: () => ({
         product: PRODUCT, version: VERSION, dataDir,
-        baseUrl: `${listener?.secure ? 'https' : 'http'}://${host === '::1' ? '[::1]' : host}:${listener?.port ?? requestedPort}`,
+        baseUrl: `${listener?.secure ? 'https' : 'http'}://${dialHost}:${listener?.port ?? requestedPort}`,
         tls: { enabled: Boolean(tls), error: tlsError },
         automaticRefresh: refresh,
         networkMode: process.env.OFM_TEST_UPSTREAM ? 'fixture' : 'live',
@@ -786,7 +824,8 @@ export async function startStandalone({
       logger.warn?.(`our-free-model standalone: TLS material is unusable (${tlsError}); the listener stays on HTTP`)
     }
     listener = await startForwardServer({
-      config: () => ({ host, port: requestedPort, enabled: settings.get().enabled !== false, key: settings.get().forwardKey }),
+      config: () => ({ host: normalizedHost, port: requestedPort, enabled: settings.get().enabled !== false, key: settings.get().forwardKey }),
+      allowNonLoopback: nonLoopback,
       complete: runtime.complete,
       modelRows: runtime.publicModelRows, media,
       authenticate: key => {
@@ -799,10 +838,12 @@ export async function startStandalone({
         try { recordGatewayUsage(stores.stats, event.principal?.id, { tokens: event.tokens, estimatedTokens: event.estimatedTokens, status: event.status }) } catch { /* telemetry never blocks inference */ }
       },
       optimize: () => localOptimizeConfig(settings.get().localOptimize),
-      health: () => ({
+      // On non-loopback binds avoid exposing product version or capability
+      // fingerprints to unauthenticated network callers; use /healthz for probes.
+      health: () => nonLoopback ? { ok: true } : {
         ok: true, service: PRODUCT, product: 'standalone', version: VERSION,
         capabilities: { anonymous: true, kilo: true, eac: true, accountChannels: true, webUi: true },
-      }),
+      },
       handleRequest: async (req, res) => await localHub?.handleAgentRequest(req, res) || management.handleRequest(req, res),
       log: message => logger.warn?.(`our-free-model standalone: ${message}`),
       tls,
@@ -885,13 +926,16 @@ export async function startStandalone({
     void ready.catch(() => {})
     return {
       product: PRODUCT, version: VERSION, dataDir,
-      url: `${listener.secure ? 'https' : 'http'}://${host === '::1' ? '[::1]' : host}:${listener.port}`,
-      managementUrl: `${listener.secure ? 'https' : 'http'}://${host === '::1' ? '[::1]' : host}:${listener.port}/${management.bootstrapFragment}`,
+      host: normalizedHost,
+      nonLoopback,
+      url: `${listener.secure ? 'https' : 'http'}://${dialHost}:${listener.port}`,
+      bindUrl: `${listener.secure ? 'https' : 'http'}://${urlHost}:${listener.port}`,
+      managementUrl: `${listener.secure ? 'https' : 'http'}://${dialHost}:${listener.port}/${management.bootstrapFragment}`,
       // Available only to an owner holding this in-process service object.
       // HTTP clients still have exactly the existing authentication surface.
       createManagementBootstrap() {
         if (stopped) throw new Error('Standalone service is stopping')
-        return `${listener.secure ? 'https' : 'http'}://${host === '::1' ? '[::1]' : host}:${listener.port}/${management.mintBootstrap()}`
+        return `${listener.secure ? 'https' : 'http'}://${dialHost}:${listener.port}/${management.mintBootstrap()}`
       },
       port: listener.port,
       keyFile: path.join(dataDir, 'settings.json'),
