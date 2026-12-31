@@ -1694,6 +1694,13 @@ window.__ModuleLoader__.load({
         'guide.output': '最大输出',
         'guide.source': '可用性来源',
         'guide.ttft': '本机首字时间',
+        'guide.p50Ttft': '本机 P50 首字',
+        'guide.tps': '本机解码速度',
+        'guide.sortBy': '排序方式',
+        'guide.sortDefault': '默认推荐',
+        'guide.sortTtft': '首字最快 (TTFT)',
+        'guide.sortP50': 'P50 首字最快',
+        'guide.sortTps': '解码最快 (TPS)',
         'guide.measuredAt': '测量时间',
         'guide.sample': '测试回复样本',
         'guide.cost': '成本',
@@ -3383,6 +3390,13 @@ window.__ModuleLoader__.load({
         'guide.output': 'Maximum output',
         'guide.source': 'Availability source',
         'guide.ttft': 'Local time to first token',
+        'guide.p50Ttft': 'Local P50 TTFT',
+        'guide.tps': 'Local decode speed',
+        'guide.sortBy': 'Sort by',
+        'guide.sortDefault': 'Default',
+        'guide.sortTtft': 'Fastest TTFT',
+        'guide.sortP50': 'Fastest P50 TTFT',
+        'guide.sortTps': 'Fastest decode (TPS)',
         'guide.measuredAt': 'Measured at',
         'guide.sample': 'Test response sample',
         'guide.cost': 'Cost',
@@ -5072,6 +5086,13 @@ window.__ModuleLoader__.load({
         'guide.output': 'Максимум ответа',
         'guide.source': 'Источник доступности',
         'guide.ttft': 'Локальное время до токена',
+        'guide.p50Ttft': 'Локальный P50 TTFT',
+        'guide.tps': 'Скорость декодирования',
+        'guide.sortBy': 'Сортировка',
+        'guide.sortDefault': 'По умолчанию',
+        'guide.sortTtft': 'Быстрее TTFT',
+        'guide.sortP50': 'Быстрее P50 TTFT',
+        'guide.sortTps': 'Быстрее декод (TPS)',
         'guide.measuredAt': 'Время замера',
         'guide.sample': 'Образец ответа проверки',
         'guide.cost': 'Стоимость',
@@ -9454,10 +9475,12 @@ html[data-ofm-quality="low"] .ofm_root::before{content:none!important}
     }
 
     // ── model roster ──────────────────────────────────────────────────────────
-/** @typedef {{ id: string, kind?: string, testModelId?: string, name?: string, channel?: string, route?: string | null, routable?: boolean, vision?: boolean, reasoning?: boolean, contextWindow?: number, maxOutput?: number, availability?: string, availabilityState?: string, availabilitySource?: string, ttftMs?: number | null, probedAt?: number, sample?: string }} GuideModel */
+/** @typedef {{ id: string, kind?: string, testModelId?: string, name?: string, channel?: string, route?: string | null, routable?: boolean, vision?: boolean, reasoning?: boolean, contextWindow?: number, maxOutput?: number, availability?: string, availabilityState?: string, availabilitySource?: string, ttftMs?: number | null, tps?: number | null, tokensPerSecond?: number | null, p50Ms?: number | null, p50TtftMs?: number | null, probedAt?: number, sample?: string }} GuideModel */
 /** @typedef {{ availability: string, routable: string, vision: string, reasoning: string, minContext: number, minOutput: number }} GuideFilters */
+/** @typedef {{ avgTtftMs?: number, tps?: number, p50TtftMs?: number, sampleCount: number }} GuideSpeedStats */
 
 const GUIDE_TASKS = Object.freeze(['code', 'creative', 'document', 'vision'])
+const GUIDE_SORT_MODES = Object.freeze(['default', 'ttft', 'tps', 'p50'])
 
 /** @param {string} task @returns {GuideFilters} */
 function guideFiltersFor(task) {
@@ -9472,6 +9495,11 @@ function guideFiltersFor(task) {
 /** @param {unknown} value */
 function guidePositive(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/** @param {unknown} value */
+function guideNonNegative(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
 /** @param {GuideModel} model */
@@ -9497,6 +9525,89 @@ function guideMeasurement(model) {
   }
 }
 
+/** @param {number[]} values */
+function guideMedian(values) {
+  if (values.length === 0) return undefined
+  const sorted = [...values].sort((left, right) => left - right)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2)
+}
+
+/**
+ * Index local `/stats` rows and per-call samples by model id, computing true
+ * local P50 TTFT from successful samples without fabricating missing metrics.
+ *
+ * @param {ReadonlyMap<string, GuideSpeedStats> | readonly Record<string, any>[] | { models?: readonly Record<string, any>[], samples?: readonly Record<string, any>[] } | null | undefined} stats
+ * @returns {Map<string, GuideSpeedStats>}
+ */
+function buildGuideSpeedMap(stats) {
+  if (stats instanceof Map) return stats
+  /** @type {Map<string, GuideSpeedStats>} */
+  const map = new Map()
+  const models = Array.isArray(stats) ? stats : Array.isArray(stats?.models) ? stats.models : []
+  const samples = Array.isArray(stats) ? [] : Array.isArray(stats?.samples) ? stats.samples : []
+  for (const row of models) {
+    if (!row || typeof row.model !== 'string' || row.model.length === 0 || map.has(row.model)) continue
+    map.set(row.model, {
+      avgTtftMs: guideNonNegative(row.avgTtftMs),
+      tps: guidePositive(row.tps),
+      p50TtftMs: guideNonNegative(row.p50TtftMs ?? row.p50Ms),
+      sampleCount: 0,
+    })
+  }
+  /** @type {Map<string, number[]>} */
+  const buckets = new Map()
+  for (const sample of samples) {
+    if (!sample || typeof sample.model !== 'string' || sample.model.length === 0 || sample.ok !== true) continue
+    const ttftMs = guideNonNegative(sample.ttftMs)
+    if (ttftMs === undefined) continue
+    const list = buckets.get(sample.model)
+    if (list) list.push(ttftMs)
+    else buckets.set(sample.model, [ttftMs])
+  }
+  for (const [modelId, values] of buckets) {
+    const existing = map.get(modelId) ?? { avgTtftMs: undefined, tps: undefined, p50TtftMs: undefined, sampleCount: 0 }
+    const p50TtftMs = guideMedian(values)
+    map.set(modelId, {
+      ...existing,
+      p50TtftMs: p50TtftMs ?? existing.p50TtftMs,
+      sampleCount: values.length,
+    })
+  }
+  return map
+}
+
+/**
+ * Resolve a model's stats entry across its canonical id, testModelId, and guide key.
+ *
+ * @param {GuideModel} model
+ * @param {ReadonlyMap<string, GuideSpeedStats> | undefined} statsMap
+ * @returns {GuideSpeedStats | undefined}
+ */
+function lookupGuideSpeedStats(model, statsMap) {
+  if (!(statsMap instanceof Map)) return undefined
+  return statsMap.get(model.id)
+    ?? (typeof model.testModelId === 'string' && model.testModelId.length > 0 ? statsMap.get(model.testModelId) : undefined)
+    ?? statsMap.get(guideModelKey(model))
+}
+
+/**
+ * Extract local-only speed metrics for ranking and comparison.
+ * Never fabricates speeds for unmeasured models.
+ *
+ * @param {GuideModel} model
+ * @param {{ avgTtftMs?: number | null, tps?: number | null, p50Ms?: number | null, p50TtftMs?: number | null, sampleCount?: number }} [statsRow]
+ */
+function guideSpeedMetrics(model, statsRow) {
+  const local = ['manual', 'probe', 'passive'].includes(model.availabilitySource ?? '')
+  const measurement = guideMeasurement(model)
+  const ttftMs = measurement.ttftMs ?? guideNonNegative(statsRow?.avgTtftMs)
+  const tps = (local ? guidePositive(model.tps ?? model.tokensPerSecond) : undefined) ?? guidePositive(statsRow?.tps)
+  const p50TtftMs = (local ? guideNonNegative(model.p50TtftMs ?? model.p50Ms) : undefined) ?? guideNonNegative(statsRow?.p50TtftMs ?? statsRow?.p50Ms)
+  const sampleCount = typeof statsRow?.sampleCount === 'number' && Number.isSafeInteger(statsRow.sampleCount) && statsRow.sampleCount > 0 ? statsRow.sampleCount : 0
+  return { ttftMs, p50TtftMs, tps, sampleCount }
+}
+
 /** @param {GuideModel} model */
 function guideAvailabilityOrder(model) {
   if (model.routable !== true) return 3
@@ -9519,9 +9630,41 @@ function compareGuideModels(left, right) {
     || guideModelKey(left).localeCompare(guideModelKey(right), 'en')
 }
 
-/** @param {GuideModel[]} catalog @param {GuideFilters} filters */
-function selectGuideModels(catalog, filters) {
+/**
+ * @param {GuideModel} left
+ * @param {GuideModel} right
+ * @param {'default' | 'ttft' | 'tps' | 'p50'} sortBy
+ * @param {Map<string, GuideSpeedStats>} statsMap
+ */
+function compareGuideModelsByMode(left, right, sortBy, statsMap) {
+  if (sortBy === 'default') return compareGuideModels(left, right)
+  const state = guideAvailabilityOrder(left) - guideAvailabilityOrder(right)
+  if (state) return state
+  const leftMetrics = guideSpeedMetrics(left, lookupGuideSpeedStats(left, statsMap))
+  const rightMetrics = guideSpeedMetrics(right, lookupGuideSpeedStats(right, statsMap))
+  const leftValue = sortBy === 'tps' ? leftMetrics.tps : sortBy === 'p50' ? leftMetrics.p50TtftMs : leftMetrics.ttftMs
+  const rightValue = sortBy === 'tps' ? rightMetrics.tps : sortBy === 'p50' ? rightMetrics.p50TtftMs : rightMetrics.ttftMs
+  if (leftValue !== undefined && rightValue === undefined) return -1
+  if (leftValue === undefined && rightValue !== undefined) return 1
+  if (leftValue !== undefined && rightValue !== undefined && leftValue !== rightValue) {
+    return sortBy === 'tps' ? rightValue - leftValue : leftValue - rightValue
+  }
+  return compareGuideModels(left, right)
+}
+
+/**
+ * @param {GuideModel[]} catalog
+ * @param {GuideFilters} filters
+ * @param {{ sortBy?: string, stats?: ReadonlyMap<string, GuideSpeedStats> | { models?: readonly Record<string, any>[], samples?: readonly Record<string, any>[] } | null, statsModels?: readonly Record<string, any>[] | ReadonlyMap<string, any>, statsSamples?: readonly Record<string, any>[] }} [options]
+ */
+function selectGuideModels(catalog, filters, options = {}) {
   const threshold = (/** @type {unknown} */ value) => guidePositive(value) ?? 0
+  const sortBy = GUIDE_SORT_MODES.includes(options?.sortBy ?? '') ? /** @type {'default' | 'ttft' | 'tps' | 'p50'} */ (options.sortBy) : 'default'
+  const statsMap = options?.stats !== undefined
+    ? buildGuideSpeedMap(options.stats)
+    : options?.statsModels instanceof Map
+      ? options.statsModels
+      : buildGuideSpeedMap({ models: options?.statsModels, samples: options?.statsSamples })
   const matches = catalog.filter(model =>
     model.kind !== 'embedding'
     && (filters.availability === 'all' || guideAvailability(model) === filters.availability)
@@ -9530,7 +9673,7 @@ function selectGuideModels(catalog, filters) {
     && (filters.reasoning === 'all' || model.reasoning === (filters.reasoning === 'yes'))
     && (threshold(filters.minContext) === 0 || (guidePositive(model.contextWindow) ?? 0) >= threshold(filters.minContext))
     && (threshold(filters.minOutput) === 0 || (guidePositive(model.maxOutput) ?? 0) >= threshold(filters.minOutput)))
-    .sort(compareGuideModels)
+    .sort((left, right) => compareGuideModelsByMode(left, right, sortBy, statsMap))
   return {
     total: matches.length,
     // Keep the complete fact-filtered list available to the page. The first
@@ -11451,8 +11594,9 @@ function renderQrSvg(
       filters.routable === 'yes' && model.routable === true ? t('guide.reasonRoutable') : '',
     ].filter(Boolean).join(' · ') || t('guide.reasonFacts')
 
-    function guideFacts(model, t) {
+    function guideFacts(model, t, statsRow) {
       const measurement = guideMeasurement(model)
+      const speed = guideSpeedMetrics(model, statsRow)
       return [
         [t('guide.channel'), model.channel || t('guide.unknown')],
         [t('guide.context'), guideCapacity(model.contextWindow, t)],
@@ -11462,15 +11606,18 @@ function renderQrSvg(
         [t('guide.availability'), guideStates(t)[guideAvailability(model)]],
         [t('guide.routable'), guideFlag(model.routable, t)],
         [t('guide.source'), guideSources(t)[model.availabilitySource] || t('guide.unknown')],
-        [t('guide.ttft'), measurement.ttftMs === undefined ? t('guide.unknown') : `${measurement.ttftMs.toLocaleString(t.locale)} ms`],
+        [t('guide.ttft'), speed.ttftMs === undefined ? t('guide.unknown') : `${speed.ttftMs.toLocaleString(t.locale)} ms`],
+        [t('guide.p50Ttft'), speed.p50TtftMs === undefined ? t('guide.unknown') : `${speed.p50TtftMs.toLocaleString(t.locale)} ms`],
+        [t('guide.tps'), speed.tps === undefined ? t('guide.unknown') : `${speed.tps.toLocaleString(t.locale)} tok/s`],
         [t('guide.measuredAt'), measurement.at === undefined ? t('guide.unknown') : new Date(measurement.at).toLocaleString(t.locale)],
         [t('guide.sample'), measurement.sample ?? t('guide.unknown')],
         [t('guide.cost'), t('guide.unknown')],
       ]
     }
 
-    function GuideCompare({ models, t, onClose }) {
+    function GuideCompare({ models, statsMap, t, onClose }) {
       const dialog = useRef(null)
+      const statsFor = model => lookupGuideSpeedStats(model, statsMap)
       useEffect(() => {
         const node = dialog.current
         const close = event => {
@@ -11490,15 +11637,17 @@ function renderQrSvg(
           h('div', { className: 'ofm_annbody' }, h('p', null, t('guide.compareNote')),
             h('div', { className: 'ofm_guidetable' }, h('table', null,
               h('thead', null, h('tr', null, h('th', null, t('guide.fact')), models.map(model => h('th', { key: guideModelKey(model) }, model.name || model.id)))),
-              h('tbody', null, guideFacts(models[0] ?? { id: '' }, t).map(([label], index) => h('tr', { key: label },
-                h('th', { scope: 'row' }, label), models.map(model => h('td', { key: guideModelKey(model) }, guideFacts(model, t)[index][1])))))))),
+              h('tbody', null, guideFacts(models[0] ?? { id: '' }, t, statsFor(models[0] ?? { id: '' })).map(([label], index) => h('tr', { key: label },
+                h('th', { scope: 'row' }, label), models.map(model => h('td', { key: guideModelKey(model) }, guideFacts(model, t, statsFor(model))[index][1])))))))),
           h('div', { className: 'ofm_modalfoot' }, h(Button, { onClick: onClose }, t('guide.close'))))), document.body)
     }
 
-    function GuidePage({ t, data, go, goStudio }) {
+    function GuidePage({ t, data, stats, go, goStudio }) {
       const [task, setTask] = useState('code')
       const [filters, setFilters] = useState(() => guideFiltersFor('code'))
+      const [sortBy, setSortBy] = useState('default')
       const [catalog, setCatalog] = useState(() => data.catalog ?? [])
+      const [statsData, setStatsData] = useState(() => stats ?? null)
       const [pending, setPending] = useState(false)
       const [skeleton, setSkeleton] = useState(false)
       const [error, setError] = useState('')
@@ -11510,6 +11659,7 @@ function renderQrSvg(
       const generation = useRef(0)
       const inFlight = useRef(false)
       useEffect(() => { setCatalog(data.catalog ?? []) }, [data.catalog])
+      useEffect(() => { if (stats) setStatsData(stats) }, [stats])
       const refresh = useCallback(async () => {
         if (inFlight.current) return
         inFlight.current = true
@@ -11517,9 +11667,12 @@ function renderQrSvg(
         setPending(true); setError('')
         const timer = setTimeout(() => { if (live.current && current === generation.current) setSkeleton(true) }, 200)
         try {
-          const payload = await api('/summary')
+          const [payload, statsPayload] = await Promise.all([api('/summary'), api('/stats').catch(() => null)])
           if (!Array.isArray(payload.catalog)) throw new Error(t('guide.failed'))
-          if (live.current && current === generation.current) setCatalog(payload.catalog)
+          if (live.current && current === generation.current) {
+            setCatalog(payload.catalog)
+            if (statsPayload && typeof statsPayload === 'object') setStatsData(statsPayload)
+          }
         } catch (reason) {
           if (live.current && current === generation.current) setError(String(reason?.message ?? reason))
         } finally {
@@ -11533,9 +11686,10 @@ function renderQrSvg(
         return () => { live.current = false; generation.current++; inFlight.current = false }
       }, [refresh])
       useEffect(() => { setSelected(previous => previous.filter(key => catalog.some(model => guideModelKey(model) === key))) }, [catalog])
-      const result = useMemo(() => selectGuideModels(catalog, filters), [catalog, filters])
+      const statsMap = useMemo(() => buildGuideSpeedMap(statsData), [statsData])
+      const result = useMemo(() => selectGuideModels(catalog, filters, { sortBy, stats: statsMap }), [catalog, filters, sortBy, statsMap])
       const comparison = selected.map(key => catalog.find(model => guideModelKey(model) === key)).filter(Boolean)
-      useEffect(() => { setVisibleCount(18) }, [task, filters])
+      useEffect(() => { setVisibleCount(18) }, [task, filters, sortBy])
       const patch = value => setFilters(previous => ({ ...previous, ...value }))
       const prompt = guidePrompts(t)[task]
       const showModel = model => {
@@ -11563,7 +11717,12 @@ function renderQrSvg(
           select('routable', t('guide.routable'), booleanOptions), select('vision', t('guide.vision'), booleanOptions), select('reasoning', t('guide.reasoning'), booleanOptions),
           h('label', null, t('guide.minContext'), h('input', { type: 'number', min: 0, step: 1, value: filters.minContext, onChange: event => patch({ minContext: Math.max(0, Number(event.target.value) || 0) }) })),
           h('label', null, t('guide.minOutput'), h('input', { type: 'number', min: 0, step: 1, value: filters.minOutput, onChange: event => patch({ minOutput: Math.max(0, Number(event.target.value) || 0) }) })),
-          h(Button, { kind: 'ghost', onClick: () => setFilters(guideClearFilters) }, t('guide.clear'))),
+          h('label', null, t('guide.sortBy'), h('select', { value: sortBy, onChange: event => setSortBy(event.target.value) },
+            h('option', { value: 'default' }, t('guide.sortDefault')),
+            h('option', { value: 'ttft' }, t('guide.sortTtft')),
+            h('option', { value: 'p50' }, t('guide.sortP50')),
+            h('option', { value: 'tps' }, t('guide.sortTps')))),
+          h(Button, { kind: 'ghost', onClick: () => { setFilters(guideClearFilters); setSortBy('default') } }, t('guide.clear'))),
         h('p', { className: 'ofm_note' }, t('guide.order')),
         error ? h('div', { className: 'ofm_callout', role: 'alert' }, h('p', null, t('guide.failed'), ' ', error), h(Button, { disabled: pending, onClick: refresh }, t('guide.retry'))) : null,
         h('div', { className: 'ofm_note', role: 'status', 'aria-live': 'polite' }, t('guide.results').replace('{n}', String(result.total)), pending ? ` · ${t('guide.loading')}` : ''),
@@ -11571,9 +11730,10 @@ function renderQrSvg(
         skeleton ? h('div', { className: 'ofm_guideskeleton', 'aria-hidden': 'true' }, h('span'), h('span'), h('span')) : null,
         h('div', { className: 'ofm_guidecards', 'aria-busy': pending }, result.models.slice(0, visibleCount).map(model => {
           const key = guideModelKey(model), checked = selected.includes(key)
+          const statsRow = lookupGuideSpeedStats(model, statsMap)
           return h('article', { className: 'ofm_guidecard', key }, h('h3', null, model.name || model.id), h('code', { className: 'ofm_guideid' }, model.id),
             h('p', { className: 'ofm_guidereason' }, guideReasonText(model, filters, t)),
-            h('dl', null, guideFacts(model, t).map(([label, value]) => h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
+            h('dl', null, guideFacts(model, t, statsRow).map(([label, value]) => h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
             h('div', { className: 'ofm_guidecardactions' },
               h(Button, { kind: 'ghost', onClick: () => copy(model.id, ok => { if (live.current) setNotice(ok ? t('guide.copied') : t('guide.copyFailed')) }) }, t('guide.copyModelId')),
               h(Button, { kind: 'ghost', onClick: () => showModel(model) }, t('guide.openModels')),
@@ -11584,7 +11744,7 @@ function renderQrSvg(
         result.total > visibleCount ? h('div', { className: 'ofm_guideactions ofm_guidemore' },
           h(Button, { kind: 'ghost', onClick: () => setVisibleCount(count => Math.min(count + 18, result.total)) }, t('guide.showMore')),
           h('span', { className: 'ofm_note' }, t('guide.showing').replace('{shown}', String(Math.min(visibleCount, result.total))).replace('{total}', String(result.total)))) : null,
-        !result.total ? h('div', { className: 'ofm_panel' }, h('p', null, t('guide.empty')), h(Button, { onClick: () => setFilters(guideClearFilters) }, t('guide.clear'))) : null,
+        !result.total ? h('div', { className: 'ofm_panel' }, h('p', null, t('guide.empty')), h(Button, { onClick: () => { setFilters(guideClearFilters); setSortBy('default') } }, t('guide.clear'))) : null,
         selected.length ? h('section', { className: 'ofm_panel ofm_guidecomparebar', 'aria-label': t('guide.compare') },
           h('div', { className: 'ofm_guideactions' }, h('h3', null, t('guide.compare')),
             h('span', { className: 'ofm_note' }, `${comparison.length}/3`),
@@ -11596,7 +11756,7 @@ function renderQrSvg(
           h(Button, { onClick: () => copy(prompt, ok => { if (live.current) setNotice(ok ? t('guide.copied') : t('guide.copyFailed')) }) }, t('guide.copy'))),
           task === 'creative' ? h('p', { className: 'ofm_note' }, t('guide.creativeNote')) : null,
           h('textarea', { 'aria-label': t('guide.prompt'), rows: 5, readOnly: true, value: prompt })),
-        comparing ? h(GuideCompare, { models: comparison, t, onClose: () => setComparing(false) }) : null)
+        comparing ? h(GuideCompare, { models: comparison, statsMap, t, onClose: () => setComparing(false) }) : null)
     }
     function createPoolController({ readPool, publish, setInterval, clearInterval }) {
       let started = false
@@ -18850,7 +19010,7 @@ function renderQrSvg(
             h('span', null, `${cmdEntries.length} / ${flatIds.length}`)))) : null
 
 
-      const page = tab === 'guide' ? h(GuidePage, { t, data, go: jumpTo, goStudio })
+      const page = tab === 'guide' ? h(GuidePage, { t, data, stats: stats?.data ?? stats, go: jumpTo, goStudio })
         : tab === 'studio' ? h(StudioPage, { t, page: studioPage, go: jumpTo, summary })
         : tab === 'agents' ? h(StudioPage, { t, page: 'agents', go: jumpTo, summary })
         : tab === 'profiles' ? h(StudioPage, { t, page: 'library', go: jumpTo, summary })

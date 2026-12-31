@@ -13,8 +13,9 @@
       filters.routable === 'yes' && model.routable === true ? t('guide.reasonRoutable') : '',
     ].filter(Boolean).join(' · ') || t('guide.reasonFacts')
 
-    function guideFacts(model, t) {
+    function guideFacts(model, t, statsRow) {
       const measurement = guideMeasurement(model)
+      const speed = guideSpeedMetrics(model, statsRow)
       return [
         [t('guide.channel'), model.channel || t('guide.unknown')],
         [t('guide.context'), guideCapacity(model.contextWindow, t)],
@@ -24,15 +25,18 @@
         [t('guide.availability'), guideStates(t)[guideAvailability(model)]],
         [t('guide.routable'), guideFlag(model.routable, t)],
         [t('guide.source'), guideSources(t)[model.availabilitySource] || t('guide.unknown')],
-        [t('guide.ttft'), measurement.ttftMs === undefined ? t('guide.unknown') : `${measurement.ttftMs.toLocaleString(t.locale)} ms`],
+        [t('guide.ttft'), speed.ttftMs === undefined ? t('guide.unknown') : `${speed.ttftMs.toLocaleString(t.locale)} ms`],
+        [t('guide.p50Ttft'), speed.p50TtftMs === undefined ? t('guide.unknown') : `${speed.p50TtftMs.toLocaleString(t.locale)} ms`],
+        [t('guide.tps'), speed.tps === undefined ? t('guide.unknown') : `${speed.tps.toLocaleString(t.locale)} tok/s`],
         [t('guide.measuredAt'), measurement.at === undefined ? t('guide.unknown') : new Date(measurement.at).toLocaleString(t.locale)],
         [t('guide.sample'), measurement.sample ?? t('guide.unknown')],
         [t('guide.cost'), t('guide.unknown')],
       ]
     }
 
-    function GuideCompare({ models, t, onClose }) {
+    function GuideCompare({ models, statsMap, t, onClose }) {
       const dialog = useRef(null)
+      const statsFor = model => lookupGuideSpeedStats(model, statsMap)
       useEffect(() => {
         const node = dialog.current
         const close = event => {
@@ -52,15 +56,17 @@
           h('div', { className: 'ofm_annbody' }, h('p', null, t('guide.compareNote')),
             h('div', { className: 'ofm_guidetable' }, h('table', null,
               h('thead', null, h('tr', null, h('th', null, t('guide.fact')), models.map(model => h('th', { key: guideModelKey(model) }, model.name || model.id)))),
-              h('tbody', null, guideFacts(models[0] ?? { id: '' }, t).map(([label], index) => h('tr', { key: label },
-                h('th', { scope: 'row' }, label), models.map(model => h('td', { key: guideModelKey(model) }, guideFacts(model, t)[index][1])))))))),
+              h('tbody', null, guideFacts(models[0] ?? { id: '' }, t, statsFor(models[0] ?? { id: '' })).map(([label], index) => h('tr', { key: label },
+                h('th', { scope: 'row' }, label), models.map(model => h('td', { key: guideModelKey(model) }, guideFacts(model, t, statsFor(model))[index][1])))))))),
           h('div', { className: 'ofm_modalfoot' }, h(Button, { onClick: onClose }, t('guide.close'))))), document.body)
     }
 
-    function GuidePage({ t, data, go, goStudio }) {
+    function GuidePage({ t, data, stats, go, goStudio }) {
       const [task, setTask] = useState('code')
       const [filters, setFilters] = useState(() => guideFiltersFor('code'))
+      const [sortBy, setSortBy] = useState('default')
       const [catalog, setCatalog] = useState(() => data.catalog ?? [])
+      const [statsData, setStatsData] = useState(() => stats ?? null)
       const [pending, setPending] = useState(false)
       const [skeleton, setSkeleton] = useState(false)
       const [error, setError] = useState('')
@@ -72,6 +78,7 @@
       const generation = useRef(0)
       const inFlight = useRef(false)
       useEffect(() => { setCatalog(data.catalog ?? []) }, [data.catalog])
+      useEffect(() => { if (stats) setStatsData(stats) }, [stats])
       const refresh = useCallback(async () => {
         if (inFlight.current) return
         inFlight.current = true
@@ -79,9 +86,12 @@
         setPending(true); setError('')
         const timer = setTimeout(() => { if (live.current && current === generation.current) setSkeleton(true) }, 200)
         try {
-          const payload = await api('/summary')
+          const [payload, statsPayload] = await Promise.all([api('/summary'), api('/stats').catch(() => null)])
           if (!Array.isArray(payload.catalog)) throw new Error(t('guide.failed'))
-          if (live.current && current === generation.current) setCatalog(payload.catalog)
+          if (live.current && current === generation.current) {
+            setCatalog(payload.catalog)
+            if (statsPayload && typeof statsPayload === 'object') setStatsData(statsPayload)
+          }
         } catch (reason) {
           if (live.current && current === generation.current) setError(String(reason?.message ?? reason))
         } finally {
@@ -95,9 +105,10 @@
         return () => { live.current = false; generation.current++; inFlight.current = false }
       }, [refresh])
       useEffect(() => { setSelected(previous => previous.filter(key => catalog.some(model => guideModelKey(model) === key))) }, [catalog])
-      const result = useMemo(() => selectGuideModels(catalog, filters), [catalog, filters])
+      const statsMap = useMemo(() => buildGuideSpeedMap(statsData), [statsData])
+      const result = useMemo(() => selectGuideModels(catalog, filters, { sortBy, stats: statsMap }), [catalog, filters, sortBy, statsMap])
       const comparison = selected.map(key => catalog.find(model => guideModelKey(model) === key)).filter(Boolean)
-      useEffect(() => { setVisibleCount(18) }, [task, filters])
+      useEffect(() => { setVisibleCount(18) }, [task, filters, sortBy])
       const patch = value => setFilters(previous => ({ ...previous, ...value }))
       const prompt = guidePrompts(t)[task]
       const showModel = model => {
@@ -125,7 +136,12 @@
           select('routable', t('guide.routable'), booleanOptions), select('vision', t('guide.vision'), booleanOptions), select('reasoning', t('guide.reasoning'), booleanOptions),
           h('label', null, t('guide.minContext'), h('input', { type: 'number', min: 0, step: 1, value: filters.minContext, onChange: event => patch({ minContext: Math.max(0, Number(event.target.value) || 0) }) })),
           h('label', null, t('guide.minOutput'), h('input', { type: 'number', min: 0, step: 1, value: filters.minOutput, onChange: event => patch({ minOutput: Math.max(0, Number(event.target.value) || 0) }) })),
-          h(Button, { kind: 'ghost', onClick: () => setFilters(guideClearFilters) }, t('guide.clear'))),
+          h('label', null, t('guide.sortBy'), h('select', { value: sortBy, onChange: event => setSortBy(event.target.value) },
+            h('option', { value: 'default' }, t('guide.sortDefault')),
+            h('option', { value: 'ttft' }, t('guide.sortTtft')),
+            h('option', { value: 'p50' }, t('guide.sortP50')),
+            h('option', { value: 'tps' }, t('guide.sortTps')))),
+          h(Button, { kind: 'ghost', onClick: () => { setFilters(guideClearFilters); setSortBy('default') } }, t('guide.clear'))),
         h('p', { className: 'ofm_note' }, t('guide.order')),
         error ? h('div', { className: 'ofm_callout', role: 'alert' }, h('p', null, t('guide.failed'), ' ', error), h(Button, { disabled: pending, onClick: refresh }, t('guide.retry'))) : null,
         h('div', { className: 'ofm_note', role: 'status', 'aria-live': 'polite' }, t('guide.results').replace('{n}', String(result.total)), pending ? ` · ${t('guide.loading')}` : ''),
@@ -133,9 +149,10 @@
         skeleton ? h('div', { className: 'ofm_guideskeleton', 'aria-hidden': 'true' }, h('span'), h('span'), h('span')) : null,
         h('div', { className: 'ofm_guidecards', 'aria-busy': pending }, result.models.slice(0, visibleCount).map(model => {
           const key = guideModelKey(model), checked = selected.includes(key)
+          const statsRow = lookupGuideSpeedStats(model, statsMap)
           return h('article', { className: 'ofm_guidecard', key }, h('h3', null, model.name || model.id), h('code', { className: 'ofm_guideid' }, model.id),
             h('p', { className: 'ofm_guidereason' }, guideReasonText(model, filters, t)),
-            h('dl', null, guideFacts(model, t).map(([label, value]) => h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
+            h('dl', null, guideFacts(model, t, statsRow).map(([label, value]) => h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
             h('div', { className: 'ofm_guidecardactions' },
               h(Button, { kind: 'ghost', onClick: () => copy(model.id, ok => { if (live.current) setNotice(ok ? t('guide.copied') : t('guide.copyFailed')) }) }, t('guide.copyModelId')),
               h(Button, { kind: 'ghost', onClick: () => showModel(model) }, t('guide.openModels')),
@@ -146,7 +163,7 @@
         result.total > visibleCount ? h('div', { className: 'ofm_guideactions ofm_guidemore' },
           h(Button, { kind: 'ghost', onClick: () => setVisibleCount(count => Math.min(count + 18, result.total)) }, t('guide.showMore')),
           h('span', { className: 'ofm_note' }, t('guide.showing').replace('{shown}', String(Math.min(visibleCount, result.total))).replace('{total}', String(result.total)))) : null,
-        !result.total ? h('div', { className: 'ofm_panel' }, h('p', null, t('guide.empty')), h(Button, { onClick: () => setFilters(guideClearFilters) }, t('guide.clear'))) : null,
+        !result.total ? h('div', { className: 'ofm_panel' }, h('p', null, t('guide.empty')), h(Button, { onClick: () => { setFilters(guideClearFilters); setSortBy('default') } }, t('guide.clear'))) : null,
         selected.length ? h('section', { className: 'ofm_panel ofm_guidecomparebar', 'aria-label': t('guide.compare') },
           h('div', { className: 'ofm_guideactions' }, h('h3', null, t('guide.compare')),
             h('span', { className: 'ofm_note' }, `${comparison.length}/3`),
@@ -158,5 +175,5 @@
           h(Button, { onClick: () => copy(prompt, ok => { if (live.current) setNotice(ok ? t('guide.copied') : t('guide.copyFailed')) }) }, t('guide.copy'))),
           task === 'creative' ? h('p', { className: 'ofm_note' }, t('guide.creativeNote')) : null,
           h('textarea', { 'aria-label': t('guide.prompt'), rows: 5, readOnly: true, value: prompt })),
-        comparing ? h(GuideCompare, { models: comparison, t, onClose: () => setComparing(false) }) : null)
+        comparing ? h(GuideCompare, { models: comparison, statsMap, t, onClose: () => setComparing(false) }) : null)
     }

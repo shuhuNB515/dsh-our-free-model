@@ -543,7 +543,7 @@
             h('span', null, `${cmdEntries.length} / ${flatIds.length}`)))) : null
 
 
-      const page = tab === 'guide' ? h(GuidePage, { t, data, go: jumpTo, goStudio })
+      const page = tab === 'guide' ? h(GuidePage, { t, data, stats: stats?.data ?? stats, go: jumpTo, goStudio })
         : tab === 'studio' ? h(StudioPage, { t, page: studioPage, go: jumpTo, summary })
         : tab === 'agents' ? h(StudioPage, { t, page: 'agents', go: jumpTo, summary })
         : tab === 'profiles' ? h(StudioPage, { t, page: 'library', go: jumpTo, summary })

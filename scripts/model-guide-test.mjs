@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import vm from 'node:vm'
-import { GUIDE_TASKS, guideFiltersFor, guideAvailability, guideMeasurement, selectGuideModels } from '../src/model-guide.js'
+import { GUIDE_SORT_MODES, GUIDE_TASKS, buildGuideSpeedMap, guideFiltersFor, guideAvailability, guideMeasurement, guideSpeedMetrics, selectGuideModels } from '../src/model-guide.js'
 import { readClientSource } from './build-client.mjs'
 import fs from 'node:fs'
 
@@ -145,4 +145,122 @@ test('the plugin guide opens the owning page even when several channels share a 
       if (target === 'studio') assert.match(page.type(page.props).props.src, /\/studio\/\?page=native$/)
     }
   }
+})
+
+test('guideSpeedMetrics never fabricates unmeasured speeds or trusts listing estimates', () => {
+  assert.deepEqual(
+    guideSpeedMetrics(model('listed', { availabilitySource: 'listing', ttftMs: 50, tps: 120, p50Ms: 40 })),
+    { ttftMs: undefined, p50TtftMs: undefined, tps: undefined, sampleCount: 0 },
+  )
+  assert.deepEqual(
+    guideSpeedMetrics(
+      model('local', { availabilitySource: 'probe', ttftMs: 180, tps: -5, p50Ms: NaN }),
+      { avgTtftMs: 220, tps: 64, p50TtftMs: 195, sampleCount: 3 },
+    ),
+    { ttftMs: 180, p50TtftMs: 195, tps: 64, sampleCount: 3 },
+  )
+})
+
+test('buildGuideSpeedMap computes true P50 TTFT from successful local samples only', () => {
+  const map = buildGuideSpeedMap({
+    models: [
+      { model: 'odd-model', avgTtftMs: 300, tps: 55 },
+      { model: 'even-model', avgTtftMs: 250, tps: 72 },
+      { model: 'failed-only', avgTtftMs: null, tps: null },
+    ],
+    samples: [
+      { model: 'odd-model', ok: true, ttftMs: 400 },
+      { model: 'odd-model', ok: true, ttftMs: 100 },
+      { model: 'odd-model', ok: true, ttftMs: 220 },
+      { model: 'odd-model', ok: false, ttftMs: 5 },
+      { model: 'odd-model', ok: true, ttftMs: null },
+      { model: 'even-model', ok: true, ttftMs: 100 },
+      { model: 'even-model', ok: true, ttftMs: 201 },
+      { model: 'failed-only', ok: false, ttftMs: 10 },
+      { model: 'failed-only', ok: true, ttftMs: -1 },
+      { model: 'failed-only', ok: true, ttftMs: NaN },
+    ],
+  })
+  assert.deepEqual(map.get('odd-model'), { avgTtftMs: 300, tps: 55, p50TtftMs: 220, sampleCount: 3 })
+  assert.deepEqual(map.get('even-model'), { avgTtftMs: 250, tps: 72, p50TtftMs: 151, sampleCount: 2 })
+  assert.deepEqual(map.get('failed-only'), { avgTtftMs: undefined, tps: undefined, p50TtftMs: undefined, sampleCount: 0 })
+})
+
+test('speed ranking modes sort by local TTFT, TPS, and P50 while keeping unmeasured models last', () => {
+  assert.deepEqual([...GUIDE_SORT_MODES], ['default', 'ttft', 'tps', 'p50'])
+  const catalog = [
+    model('unmeasured', { availability: 'available' }),
+    model('slow-ttft-fast-tps', { availability: 'available', availabilitySource: 'manual', ttftMs: 600, testModelId: 'alias/slow-ttft' }),
+    model('fast-ttft-slow-tps', { availability: 'available', availabilitySource: 'probe', ttftMs: 120 }),
+    model('unavailable-instant', { availability: 'unavailable', availabilitySource: 'manual', ttftMs: 10 }),
+  ]
+  const stats = {
+    models: [
+      { model: 'alias/slow-ttft', tps: 95 },
+      { model: 'fast-ttft-slow-tps', tps: 28 },
+      { model: 'unavailable-instant', tps: 300 },
+    ],
+    samples: [
+      { model: 'alias/slow-ttft', ok: true, ttftMs: 520 },
+      { model: 'alias/slow-ttft', ok: true, ttftMs: 640 },
+      { model: 'fast-ttft-slow-tps', ok: true, ttftMs: 140 },
+      { model: 'fast-ttft-slow-tps', ok: true, ttftMs: 160 },
+      { model: 'unavailable-instant', ok: true, ttftMs: 12 },
+    ],
+  }
+  const filters = { ...guideFiltersFor('code'), availability: 'all' }
+  assert.deepEqual(
+    selectGuideModels(catalog, filters, { sortBy: 'ttft', stats }).models.map(row => row.id),
+    ['fast-ttft-slow-tps', 'slow-ttft-fast-tps', 'unmeasured', 'unavailable-instant'],
+  )
+  assert.deepEqual(
+    selectGuideModels(catalog, filters, { sortBy: 'tps', stats }).models.map(row => row.id),
+    ['slow-ttft-fast-tps', 'fast-ttft-slow-tps', 'unmeasured', 'unavailable-instant'],
+  )
+  assert.deepEqual(
+    selectGuideModels(catalog, filters, { sortBy: 'p50', stats }).models.map(row => row.id),
+    ['fast-ttft-slow-tps', 'slow-ttft-fast-tps', 'unmeasured', 'unavailable-instant'],
+  )
+})
+
+test('plugin GuidePage renders local P50 TTFT, decode TPS, and speed sort options from Shell stats', () => {
+  let bundle
+  const window = {
+    __ModuleLoader__: { load: value => { bundle = value } },
+    localStorage: { getItem: key => key === 'ofm.tab' ? 'guide' : null },
+  }
+  vm.runInNewContext(readClientSource().bytes.toString('utf8'), { window })
+  const state = []
+  let cursor = 0
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: initial => {
+      const slot = cursor++
+      if (!(slot in state)) state[slot] = typeof initial === 'function' ? initial() : initial
+      return [state[slot], value => { state[slot] = typeof value === 'function' ? value(state[slot]) : value }]
+    },
+    useEffect: () => {},
+    useMemo: factory => factory(),
+    useRef: current => ({ current }),
+    useCallback: fn => fn,
+  }
+  const { Shell } = bundle.factory(() => react).__test
+  const data = {
+    settings: { enabled: true },
+    catalog: [model('fast-model', { availability: 'available', availabilitySource: 'probe', ttftMs: 120 })],
+  }
+  const stats = {
+    data: {
+      models: [{ model: 'fast-model', tps: 88 }],
+      samples: [{ model: 'fast-model', ok: true, ttftMs: 135 }],
+    },
+  }
+  cursor = 0
+  const panel = Shell({ t: key => key, data, stats }).children.find(node => node?.props?.role === 'tabpanel')
+  const guide = panel.children[0]
+  const tree = JSON.stringify(guide.type(guide.props))
+  assert.match(tree, /guide\.sortP50/)
+  assert.match(tree, /guide\.sortTps/)
+  assert.match(tree, /135 ms/)
+  assert.match(tree, /88 tok\/s/)
 })
