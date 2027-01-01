@@ -74,6 +74,7 @@ const suites = [
   ['client-source', '../client/source-test.mjs', []],
   ['pool-controller', 'pool-controller-test.mjs', []],
   ['client-lint', 'client-lint.mjs', []],
+  ['api-routes-module', 'api-routes-module-test.mjs', []],
   ['sponsor', 'sponsor-test.mjs', []],
   ['heatmap', 'heatmap-test.mjs', []],
   ['trust', 'trust-test.mjs', []],
